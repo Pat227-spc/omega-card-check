@@ -1,0 +1,5 @@
+*.gba binary
+*.png binary
+*.sh text eol=lf
+*.py text eol=lf
+*.s text eol=lf
