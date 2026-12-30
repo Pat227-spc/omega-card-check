@@ -1,6 +1,6 @@
 /* card.h: how the card check talks to an EZ-Flash Omega. Register numbers and the order of the accesses come from EZ-Flash's kernels
    (Apache-2.0), the measured limits from Torii's notes (Erik Båvenstrand, Apache-2.0); thank you both.
-   There is no code in this program that erases or programs the game flash or the kernel flash, and none that opens the FPGA's flash: tools/cardcheck/build.sh
+   There is no code in this program that erases or programs a flash chip, and none that opens the FPGA's flash: tools/cardcheck/build.sh
    reads the finished file and fails if there is. The whole program runs from the console's memory, so the card may vanish behind it. */
 #ifndef CARD_H
 #define CARD_H
@@ -26,7 +26,9 @@
 #define PSRAM_WIN 0x08800000u	/* menu mode: 8 MB of the 32 MB game memory */
 #define NOR_WIN 0x09000000u	/* menu mode: 8 MB of the 64 MB game NOR */
 #define SAVE_WIN 0x0E000000u
-#define PAGE_GAME 0x0200u	/* game mode: the game memory at 0x08000000, read only */
+extern u16 page_game;		/* game mode: the game memory at 0x08000000, read only. 0x0200, blue card 0x0400 (EZ-Flash's ezbluekernel.c): its 0x0200 is in the middle of the installed games */
+#define PAGE_GAME page_game
+int save_pages_there(void);	/* 1 = this Omega has the 832 KB for save states behind the 128 KB of the save */
 extern struct card_facts facts; extern struct card_verdict card;
 extern u16 menu_page;		/* 0x8002, blue card 0x0001 */
 extern u8 on_card;		/* an Omega answered */

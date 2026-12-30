@@ -1,12 +1,15 @@
 /* Card check for EZ-Flash Omega cards. Starts like a game from any kernel, moves into the console's memory, switches the card to its menu mode
    and looks at every part of it: which card it is, what could be wrong, what that means for the player and what to do.
    What it writes: /CARDCHECK.TXT (the report) and, for the SD test, /CARDCHK.TMP, which it removes again; patterns in memory that forgets when the
-   power goes; the save file's chip only where nothing is in it, and what was there is put back. It never touches the game flash or the kernel flash.
-   "Measure this Omega" (measure.c) also runs save flash commands, only when the first 64 KB of the save chip are empty, and puts the data back. */
+   power goes; the save memory only when nothing is in it. It never writes a flash chip: the code for that is not in here. */
 #include "card.h"
 #include "ff.h"
 #include "../../source/asc126_old.h"
-#define VERSION "1.4"
+#ifdef NOR_TIMES
+#define VERSION "1.6N"	/* optional build: it also times the game chip (nor_times.c) */
+#else
+#define VERSION "1.6"
+#endif
 #include "ui.h"
 FATFS fs; FIL fil; u16 first_waitcnt;
 static char report[28000] __attribute__((section(".sbss"))); static u32 report_n;
@@ -24,6 +27,7 @@ static void CARD_FAST text(const char *s, u32 x, u32 y, u16 c)
 		for(i = 0, v = (vu16 *)0x06000000 + y * 240 + x; i < 12; i++, v += 240)
 			for(b = 0; b < 6; b++) if(ASC_DATA_OLD[(u8)*s * 12 + i] & (0x80 >> b)) v[b] = c;
 }
+void text_at(const char *s, u32 x, u32 y, u16 c) { text(s, x, y, c); }
 static void CARD_FAST large(const char *s, u32 x, u32 y, u16 c)
 {
 	u32 i, b; vu16 *v;
@@ -53,51 +57,52 @@ void say(const char *f, ...)
 /* ---- findings. Each one says what it means for the player: what he may see, what is still safe, why it could be, how sure that is, what to do.
    Causes: EZ-Flash's repair guide and owners' reports ---- */
 enum { F_NONE, F_FIRMWARE, F_LOADER, F_CHIP_220C, F_KERNEL_CHIP, F_GAME_CHIP, F_PSRAM, F_PSRAM_MOVE, F_PSRAM_ALL, F_PSRAM_FAST, F_PSRAM_ONCE, F_COPY, F_SAVE, F_STATE, F_SD_NONE, F_SD_READ, F_SD_UNSTABLE,
-	F_SD_WRITE, F_SD_FULL, F_SD_FAKE, F_SD_FORMAT, F_SD_SPOT, F_SD_SLOW, F_SD_PAUSE, F_SD_LAYOUT, F_SD_BIG, F_SD_DIRTY, F_PIECES, F_GAMES, F_KIND, F_ZIP, F_SAVES, F_CLOCK_STOP, F_CLOCK_JUMP, F_CLOCK_DATE, F_CLOCK_UNSET, F_NOR, F_LIGHT, F_RUMBLE, F_COUNT };
+	F_SD_WRITE, F_SD_FULL, F_SD_FAKE, F_SD_FORMAT, F_SD_SPOT, F_SD_SLOW, F_SD_PAUSE, F_SD_LAYOUT, F_SD_BIG, F_SD_DIRTY, F_PIECES, F_GAMES, F_KIND, F_ZIP, F_SAVES, F_CLOCK_STOP, F_CLOCK_JUMP, F_CLOCK_DATE, F_CLOCK_UNSET, F_NOR, F_LIGHT, F_RUMBLE, F_BATTERY, F_SLEEP, F_COUNT };	/* new ones at the end: the report's H lines count on the order */
 enum { LOOK = 1, BAD = 2 };
 enum { MAYBE, AGAIN, FACT_ };	/* AGAIN: a fault that can come and go: another run makes it surer. MAYBE: the cause is a guess, but another run would say the same. FACT_: read from the card or a file */
-#define SAVES "your saves: another chip"
+#define SAVES "your saves"
 #define ON_SD "games and saves on the SD"
-#define NOR_TIP { "games on the Omega run without", "this RAM" }
-static const struct { u8 level, sure; const char *title, *see, *safe, *why[2], *fix[3], *tip[2]; } finding[F_COUNT] = {
- [F_FIRMWARE] = { LOOK, FACT_, "Old firmware", "some games freeze", ON_SD, { "it was never updated" }, { "Update: EZ-Flash's kernel", "Only the one for this Omega" }, { "don't switch off meanwhile" } },
- [F_LOADER] = { BAD, MAYBE, "Boot loader damaged", "may not start next time", ON_SD, { "could be an update that went", "wrong" }, { "Don't switch off yet", "Copy this report", "Ask EZ-Flash for the restore" }, { 0 } },
- [F_CHIP_220C] = { LOOK, FACT_, "This Omega can't be updated", "\"Bad NOR ID\" when updating", "everything else works", { "EZ-Flash's loader does not", "know its chip (220C)" }, { "Ask EZ-Flash or the seller" }, { 0 } },
- [F_KERNEL_CHIP] = { BAD, AGAIN, "Omega kernel reads differ", "freezes in the menu", ON_SD, { "could be dirty contacts, or", "a loose chip (S71)" }, { "Clean the Omega's contacts", "Test again", "Still there: repair" }, { "no kernel update until this", "is fine" } },
- [F_GAME_CHIP] = { BAD, AGAIN, "Omega storage does not answer", "games on the Omega don't start", SAVES, { "could be a loose or broken", "chip (S98)" }, { "Clean the Omega's contacts", "Test again", "Still there: repair" }, { 0 } },
- [F_PSRAM] = { BAD, AGAIN, "Omega RAM has bad spots", "games from SD can freeze", "saves, SD, games on Omega", { "could be dirty contacts, or", "a loose chip (S98)" }, { "Clean the Omega's contacts", "Charge console, or new AAs", "Still there: repair" }, NOR_TIP },
- [F_PSRAM_MOVE] = { BAD, AGAIN, "Omega RAM: faults come and go", "games from SD can freeze", "saves, SD, games on Omega", { "could be dirty contacts, a low", "battery or a loose chip" }, { "Clean the Omega's contacts", "Charge console, or new AAs", "Still there: repair" }, NOR_TIP },
- [F_PSRAM_ALL] = { BAD, AGAIN, "Omega RAM does not work", "games from SD: white screen", "saves, SD, games on Omega", { "could be a loose or broken", "chip (S98)" }, { "Clean the Omega's contacts", "Test again", "Still there: repair" }, NOR_TIP },
- [F_PSRAM_FAST] = { BAD, AGAIN, "Omega RAM fails at game speed", "games from SD can freeze", "saves, SD, games on Omega", { "could be a low battery in the", "console, or a weak joint" }, { "Charge console, or new AAs", "Clean the Omega's contacts", "Still there: repair" }, NOR_TIP },
- [F_PSRAM_ONCE] = { LOOK, AGAIN, "Omega RAM: one hiccup", "maybe a freeze now and then", SAVES, { "could be a low battery in the", "console, or dirty contacts" }, { "Charge console, or new AAs", "Clean the Omega's contacts", "Test again in a few days" }, { 0 } },
- [F_COPY] = { BAD, AGAIN, "Games load wrong from SD", "white screens", 0, { "could be the SD card, or the", "game chip (S98)" }, { "Try another SD card", "Test again" }, { 0 } },
- [F_SAVE] = { BAD, AGAIN, "Omega save file is not safe", "saves get lost or damaged", 0, { "could be dirty contacts, or", "a broken chip for the save" }, { "Back up your SD card's saves", "Clean the Omega's contacts", "Still there: repair" }, { 0 } },
- [F_STATE] = { BAD, AGAIN, "Omega save states go wrong", "a loaded state freezes", "normal saves, all games", { "could be a weak chip (S71)" }, { "Don't use save states", "Repair, or live without them" }, { 0 } },
- [F_SD_NONE] = { BAD, AGAIN, "SD card does not answer", "no games in the list", 0, { "could be loose, dirty", "contacts, or broken" }, { "Push the SD card in again", "Try it in another device", "Try another SD card" }, { 0 } },
- [F_SD_FORMAT] = { BAD, FACT_, "SD card has the wrong format", "no games in the list", 0, { "it needs FAT32 or exFAT" }, { "Copy your files off first", "Format: FAT32, 32 KB blocks", "Copy your files back" }, { 0 } },
- [F_SD_SPOT] = { BAD, AGAIN, "SD card has bad spots", "freezes, saves get lost", 0, { "could be worn out: always the", "same places fail" }, { "Copy your files off now", "Use a new SD card" }, { 0 } },
- [F_SD_SLOW] = { LOOK, AGAIN, "SD card is slow", "long waits", ON_SD, { "could be old or cheap, or not", "formatted well" }, { "Try another SD card", "Or format: FAT32, 32 KB" }, { 0 } },
- [F_SD_PAUSE] = { LOOK, AGAIN, "SD card makes long pauses", "errors while saving", 0, { "could be worn, or a fake" }, { "Copy your files off", "Try another SD card" }, { 0 } },
- [F_SD_LAYOUT] = { LOOK, FACT_, "SD card not formatted well", "waits: it could be faster", ON_SD, { "small blocks, or an odd start" }, { "Copy your files off first", "Format: FAT32, 32 KB blocks", "Copy your files back" }, { 0 } },
- [F_SD_BIG] = { LOOK, FACT_, "Very big SD card", "usually nothing", 0, { "EZ-Flash names up to 128 GB" }, { "Fine if all else is fine", "Trouble? Try a smaller one" }, { 0 } },
- [F_PIECES] = { LOOK, FACT_, "Games in too many pieces", "those games don't start", "the others, and your saves", { "the Omega loads a game from 62", "pieces at most" }, { "Copy those games off", "Delete them on the SD card", "Copy them back" }, { 0 } },
- [F_SD_READ] = { BAD, AGAIN, "SD card makes read errors", "freezes, missing games", 0, { "could be dirty contacts, or", "a bad SD card" }, { "Copy your files off now", "Clean the contacts", "Try another SD card" }, { 0 } },
- [F_SD_UNSTABLE] = { BAD, AGAIN, "SD card reads differ", "freezes, wrong pictures", 0, { "could be dirty contacts, or", "a bad SD card" }, { "Copy your files off now", "Clean the contacts", "Try another SD card" }, { 0 } },
- [F_SD_WRITE] = { BAD, AGAIN, "SD card can't be written", "saves are not kept", 0, { "could be its lock switch, a", "full card, or worn out" }, { "Check the lock switch", "Copy your files off", "Try another SD card" }, { 0 } },
- [F_SD_FULL] = { LOOK, FACT_, "SD card almost full", "no room for new saves", "what is on it", { "saves need free space" }, { "Make some room" }, { 0 } },
- [F_SD_FAKE] = { BAD, AGAIN, "SD card holds less than it says", "new files destroy old ones", 0, { "could be a fake SD card" }, { "Copy your files off now", "Stop using this SD card", "Sure? H2testw on a computer" }, { 0 } },
- [F_SD_DIRTY] = { LOOK, FACT_, "SD card needs a repair run", "maybe missing files", 0, { "pulled out or switched off", "while writing" }, { "Copy your saves off", "Computer: check that disk", "Windows: Properties, Tools" }, { 0 } },
- [F_GAMES] = { LOOK, MAYBE, "Damaged game files", "those games don't start", "the others, and your saves", { "could be a bad copy, or still", "zipped" }, { "Copy those games again", "Names: in CARDCHECK.TXT" }, { 0 } },
- [F_KIND] = { LOOK, FACT_, "Games of a kind it can't play", "those games don't start", "the others, and your saves", { "NES games as UNIF files: the", "Omega plays iNES files" }, { "Look for them as iNES files", "Names: in CARDCHECK.TXT" }, { 0 } },
- [F_ZIP] = { LOOK, FACT_, "Zipped games", "those games don't start", "the others, and your saves", { "the kernel can't open a .zip" }, { "Unzip: computer or phone", "Copy the unzipped games" }, { 0 } },
- [F_SAVES] = { LOOK, MAYBE, "Damaged save files", "those games start from zero", "the other saves", { "could be switched off while", "saving, or a bad SD card" }, { "Look for a copy: .bak", "After saving: menu, then off" }, { 0 } },
- [F_CLOCK_STOP] = { BAD, AGAIN, "Clock stands still", "wrong time in some games", ON_SD, { "could be the clock's battery", "or its crystal" }, { "New clock battery", "Still there: repair" }, { 0 } },
- [F_CLOCK_JUMP] = { BAD, AGAIN, "Clock jumps", "wrong time in some games", ON_SD, { "could be a broken crystal" }, { "Repair, or live without it" }, { 0 } },
- [F_CLOCK_DATE] = { LOOK, MAYBE, "Clock has no valid date", "wrong time in some games", ON_SD, { "never set, or could be an", "empty clock battery" }, { "Set it: page Omega, line 3", "Comes back: new battery" }, { 0 } },
- [F_CLOCK_UNSET] = { LOOK, FACT_, "Clock was never set", "wrong time: Pokemon and more", ON_SD, { "it still counts from 2000" }, { "Set it: page Omega, line 3" }, { "the clock itself runs fine" } },
- [F_LIGHT] = { LOOK, FACT_, "The light does not work", "no light", "everything else works", { "could be a broken light" }, { "Repair, or live without it" }, { 0 } },
- [F_RUMBLE] = { LOOK, FACT_, "Rumble does not work", "no rumble", "everything else works", { "could be a broken motor, or", "this one has none" }, { "Repair, or live without it" }, { 0 } },
- [F_NOR] = { BAD, AGAIN, "Omega storage reads differ", "games on the Omega freeze", SAVES, { "could be dirty contacts, or", "a loose chip (S98)" }, { "Clean the Omega's contacts", "Test again", "Still there: repair" }, { "games on SD are not affected" } },
+static const struct { u8 level, sure; const char *title, *see[2], *safe, *why[2], *fix[4]; } finding[F_COUNT] = {
+ [F_FIRMWARE] = { LOOK, FACT_, "Your Omega needs an update", { "Some games may freeze until then." }, ON_SD, { "it was never updated" }, { "Get the newest kernel from EZ-Flash", "Follow the instructions with it", "Don't turn it off while it updates" } },
+ [F_LOADER] = { BAD, MAYBE, "The Omega's startup is damaged", { "It works now, but it may not start", "again after you turn it off." }, ON_SD, { "could be an update that went", "wrong" }, { "Keep it on for now, if you can", "Take a photo of this screen", "Ask EZ-Flash how to restore it" } },
+ [F_CHIP_220C] = { LOOK, FACT_, "This Omega can't be updated", { "Updating stops with \"Bad NOR ID\"." }, "everything else", { "EZ-Flash's loader does not", "know its chip (220C)" }, { "You can keep playing with it", "Don't try to update it again", "Ask the seller or EZ-Flash for help" } },
+ [F_KERNEL_CHIP] = { BAD, AGAIN, "The Omega's kernel has read errors", { "The Omega's menu may freeze." }, ON_SD, { "could be dirty contacts, or", "a loose chip (S71)" }, { "Clean the Omega's gold contacts", "Run this check again", "Don't update it until this is gone", "Still there? It needs a repair" } },
+ [F_GAME_CHIP] = { BAD, AGAIN, "Omega storage is not working", { "Installed games won't start." }, SAVES, { "could be a loose or broken", "chip (S98)" }, { "Clean the Omega's gold contacts", "Run this check again", "Still there? It needs a repair", "Until then, play from the SD card" } },
+ [F_PSRAM] = { BAD, AGAIN, "Omega RAM has bad spots", { "Games from the SD card run in it, so", "they may freeze." }, "saves, installed games", { "could be dirty contacts, or", "a loose chip (S98)" }, { "Clean the Omega's gold contacts", "Charge the GBA, or use new AAs", "Run this check again", "Still there? It needs a repair" } },
+ [F_PSRAM_MOVE] = { BAD, AGAIN, "Omega RAM has random errors", { "Games from the SD card run in it, so", "they may freeze." }, "saves, installed games", { "could be dirty contacts, a low", "battery or a loose chip" }, { "Clean the Omega's gold contacts", "Charge the GBA, or use new AAs", "Run this check again", "Still there? It needs a repair" } },
+ [F_PSRAM_ALL] = { BAD, AGAIN, "Omega RAM is not working", { "Games from the SD card run in it.", "They only show a white screen." }, "saves, installed games", { "could be a loose or broken", "chip (S98)" }, { "Clean the Omega's gold contacts", "Run this check again", "Still there? It needs a repair", "Until then, play installed games" } },
+ [F_PSRAM_FAST] = { BAD, AGAIN, "Omega RAM fails at full speed", { "Games from the SD card run in it, so", "they may freeze." }, "saves, installed games", { "could be a low battery in the", "console, or a weak joint" }, { "Charge the GBA, or use new AAs", "Clean the Omega's gold contacts", "Run this check again", "Still there? It needs a repair" } },
+ [F_PSRAM_ONCE] = { LOOK, AGAIN, "Omega RAM had one error", { "A game may freeze once in a while.", "It could also be nothing." }, SAVES, { "could be a low battery in the", "console, or dirty contacts" }, { "Charge the GBA, or use new AAs", "Clean the Omega's gold contacts", "Check again in a few days" } },
+ [F_COPY] = { BAD, AGAIN, "Games load with errors", { "Games may freeze, or the screen", "stays white." }, 0, { "could be the SD card, or the", "game chip (S98)" }, { "Try another SD card", "Run this check again", "Still there? It needs a repair" } },
+ [F_SAVE] = { BAD, AGAIN, "The Omega may lose your saves", { "Your save can get damaged while you", "play." }, 0, { "could be dirty contacts, or", "a broken chip for the save" }, { "Copy your saves to a computer now", "Clean the Omega's gold contacts", "Run this check again", "Still there? It needs a repair" } },
+ [F_STATE] = { BAD, AGAIN, "Save states are not safe", { "Loading a save state may freeze", "the game." }, "normal saves, all games", { "could be a weak chip (S71)" }, { "Save inside the game instead", "A repair can fix it (chip S71)" } },
+ [F_SD_NONE] = { BAD, AGAIN, "The SD card doesn't answer", { "The game list stays empty." }, 0, { "could be loose, dirty", "contacts, or broken" }, { "Take the SD card out and back in", "Try it in a computer or phone", "Not there either? Use another one" } },
+ [F_SD_FORMAT] = { BAD, FACT_, "The SD card has the wrong format", { "The Omega can't read it, so the", "game list stays empty." }, 0, { "it needs FAT32 or exFAT" }, { "Copy your files to a computer", "Format it: FAT32, 32 KB clusters", "Copy your files back" } },
+ [F_SD_SPOT] = { BAD, AGAIN, "The SD card has bad spots", { "Games may freeze, and saves may be", "lost. It is probably worn out." }, 0, { "could be worn out: always the", "same places fail" }, { "Copy your files to a computer now", "Use a new SD card" } },
+ [F_SD_SLOW] = { LOOK, AGAIN, "The SD card is slow", { "Games take long to load." }, ON_SD, { "could be old or cheap, or not", "formatted well" }, { "It works, you can keep using it", "For faster loading, try another", " SD card" } },
+ [F_SD_PAUSE] = { LOOK, AGAIN, "The SD card stops now and then", { "Saving may fail. It may be worn out", "or a fake." }, 0, { "could be worn, or a fake" }, { "Copy your files to a computer now", "Use another SD card" } },
+ [F_SD_LAYOUT] = { LOOK, FACT_, "The SD card could be faster", { "Games take a bit longer to load." }, ON_SD, { "small blocks, or an odd start" }, { "You can leave it as it is", "Or copy your files to a computer,", " format it (FAT32, 32 KB clusters)", " and copy them back" } },
+ [F_SD_BIG] = { LOOK, FACT_, "The SD card is very big", { "EZ-Flash only promises that up to", "128 GB works. Yours may be fine." }, 0, { "EZ-Flash names up to 128 GB" }, { "Do your games work? Leave it", "If not, try 128 GB or smaller" } },
+ [F_PIECES] = { LOOK, FACT_, "Some games are in too many pieces", { "They won't start. Their files are", "scattered all over the SD card." }, "saves and other games", { "the Omega loads a game from 62", "pieces at most" }, { "Open CARDCHECK.TXT for the names", "Copy those games to a computer", "Delete them from the SD card", "Copy them back" } },
+ [F_SD_READ] = { BAD, AGAIN, "The SD card has read errors", { "Games may freeze or be missing." }, 0, { "could be dirty contacts, or", "a bad SD card" }, { "Copy your files to a computer now", "Clean the SD card's contacts", "Run this check again", "Still there? Use another SD card" } },
+ [F_SD_UNSTABLE] = { BAD, AGAIN, "The SD card gives wrong data", { "Games may freeze or look wrong." }, 0, { "could be dirty contacts, or", "a bad SD card" }, { "Copy your files to a computer now", "Clean the SD card's contacts", "Run this check again", "Still there? Use another SD card" } },
+ [F_SD_WRITE] = { BAD, AGAIN, "The SD card can't be written to", { "New saves are not kept." }, 0, { "could be its lock switch, a", "full card, or worn out" }, { "Slide its lock switch to unlocked", "Make sure it isn't full", "Run this check again", "Still there? Use another SD card" } },
+ [F_SD_FULL] = { LOOK, FACT_, "The SD card is almost full", { "There is no room for new saves." }, 0, { "saves need free space" }, { "Delete games you don't play" } },
+ [F_SD_FAKE] = { BAD, AGAIN, "The SD card is smaller than it says", { "It is probably a fake. New files", "overwrite your old ones." }, 0, { "could be a fake SD card" }, { "Don't put anything more on it", "Copy your files to a computer now", "Use another SD card", "To be sure: H2testw on a computer" } },
+ [F_SD_DIRTY] = { LOOK, FACT_, "The SD card needs a quick repair", { "It was pulled out or turned off too", "early. Some files may be missing." }, 0, { "pulled out or switched off", "while writing" }, { "Put it in a Windows computer", "Copy your saves off it", "Right-click it: Properties, Tools", "Click Check, then repair it" } },
+ [F_GAMES] = { LOOK, MAYBE, "Some game files are damaged", { "These games won't start." }, "saves and other games", { "could be a bad copy, or still", "zipped" }, { "Open CARDCHECK.TXT for the names", "Unzip them if they are zipped", "Copy those games again" } },
+ [F_KIND] = { LOOK, FACT_, "Some NES games won't start", { "The Omega can't open their type of", "file (UNIF)." }, "saves and other games", { "they are UNIF files, the Omega", "needs iNES files" }, { "Open CARDCHECK.TXT for the names", "Replace them with iNES (.nes) files" } },
+ [F_ZIP] = { LOOK, FACT_, "Some games are still zipped", { "The Omega can't open .zip files." }, "saves and other games", { "the kernel can't open a .zip" }, { "Unzip them on a computer", "Copy the unzipped games back" } },
+ [F_SAVES] = { LOOK, MAYBE, "Some save files are damaged", { "These games may start from the", "beginning." }, "your other saves", { "could be switched off while", "saving, or a bad SD card" }, { "Open CARDCHECK.TXT for the names", "Look for an older copy (.bak)", "From now on: save, go back to the", " Omega's menu, then turn it off" } },
+ [F_CLOCK_STOP] = { BAD, AGAIN, "The clock has stopped", { "Games with a clock, like Pokemon,", "show the wrong time." }, ON_SD, { "could be the clock's battery", "or a broken clock part" }, { "Replace the clock battery", "Run this check again", "Still there? It needs a repair" } },
+ [F_CLOCK_JUMP] = { BAD, AGAIN, "The clock skips time", { "Games with a clock, like Pokemon,", "show the wrong time." }, ON_SD, { "could be a broken clock part" }, { "You can still play everything", "To fix it, it needs a repair" } },
+ [F_CLOCK_DATE] = { LOOK, MAYBE, "The clock has a wrong date", { "Games with a clock, like Pokemon,", "show the wrong time." }, ON_SD, { "never set, or could be an", "empty clock battery" }, { "Go to the Omega page of the menu", "Choose \"Set the clock\"", "Wrong again later? Replace the", " clock battery" } },
+ [F_CLOCK_UNSET] = { LOOK, FACT_, "The clock was never set", { "Games with a clock, like Pokemon,", "show the wrong time." }, ON_SD, { "it still counts from 2000" }, { "Go to the Omega page of the menu", "Choose \"Set the clock\"" } },
+ [F_LIGHT] = { LOOK, FACT_, "The light is not working", { "Only the light. Games work normally." }, 0, { "could be a broken light" }, { "You can leave it, or get it repaired" } },
+ [F_RUMBLE] = { LOOK, FACT_, "Rumble is not working", { "Some Omegas have no rumble part." }, 0, { "could be a broken motor, or", "this one has none" }, { "You can leave it, or get it repaired" } },
+ [F_BATTERY] = { LOOK, MAYBE, "Clock battery likely empty", { "Games with a clock, like Pokemon,", "show the wrong time." }, SAVES, { "the clock started over at 2000", "when you switched on" }, { "To retest: set the clock, turn it", " off, wait a minute, check again", "Same message? Replace the battery" } },
+ [F_SLEEP] = { LOOK, AGAIN, "Omega RAM forgets in sleep", { "A game may go white or freeze when", "the console wakes up from sleep." }, SAVES, { "the RAM isn't refreshed", "while the console sleeps" }, { "Save before you use sleep", "Installed games aren't affected" } },
+ [F_NOR] = { BAD, AGAIN, "Omega storage has read errors", { "Installed games may freeze." }, SAVES, { "could be dirty contacts, or", "a loose chip (S98)" }, { "Clean the Omega's gold contacts", "Run this check again", "Still there? It needs a repair", "Until then, play from the SD card" } },
 };
 static u8 found[F_COUNT]; static char detail[F_COUNT][40];
 static void find(int f, const char *fmt, ...)
@@ -342,6 +347,7 @@ static void t_state(void)
 {
 	u32 p, i, r, wrong = 0; static const u8 zero[16]; u8 *base = work;	/* 32 KB + 64 */
 	test("Omega save states");
+	if(!save_pages_there()) { say("  this Omega has no memory of its own for them: not tested"); end(3, ""); return; }
 	save_page(0xA0); bytes_put((vu8 *)(SAVE_WIN + 0xFFF0), zero, 16);	/* EZ-Flash's flag: the card would copy this memory to the SD card */
 	for(r = 0; r < 2; r++)
 	{
@@ -388,7 +394,8 @@ static void t_sd_find(void)
 		else { find(F_SD_FORMAT, "%s", raw); FACT(format, "%s", raw); }
 		end(2, ""); return;
 	}
-	sd_ok = 1; f_unlink(TMP); f_unlink(SAVE_COPY); f_unlink(STATE_TMP);	/* switched off in the middle of an earlier test. The copy is not needed: what it holds was never written over */
+	sd_ok = 1; f_unlink(TMP); f_unlink(STATE_TMP);	/* switched off in the middle of an earlier test */
+	if(f_stat(SAVE_COPY, 0) == FR_OK) { f_unlink(SAVE_KEPT); if(f_rename(SAVE_COPY, SAVE_KEPT) == FR_OK) say("  a copy of a save from an earlier test is kept: %s", SAVE_KEPT); }
 	f_getfree("", &fc, &f);
 	mb = (u32)(((unsigned long long)(fs.n_fatent - 2) * fs.csize) >> 11); fr = (u32)(((unsigned long long)fc * fs.csize) >> 11);
 	FACT(format, "%s", fs.fs_type == FS_EXFAT ? "exFAT" : fs.fs_type == FS_FAT32 ? "FAT32" : fs.fs_type == FS_FAT16 ? "FAT16" : "FAT12");
@@ -663,19 +670,20 @@ out:
 }
 static u32 from_bcd(u8 v) { return (v & 15) + (v >> 4) * 10; }
 static int bcd(u8 v, u8 top) { return (v & 15) <= 9 && (v >> 4) <= 9 && from_bcd(v) <= top; }
+static int clock_at_zero(const u8 c[7]) { return !c[0] && c[1] == 1 && c[2] == 1 && !(c[4] & 0x3F) && bcd(c[5], 59); }	/* the first hour of 2000: clock_battery */
 static void t_clock(void)
 {
 	u8 t[7], w[7]; u32 f, steps = 0, odd = 0, early = 0, last;
 	test("Clock");
 	clock_get(t);
-	say("  20%02X-%02X-%02X %02X:%02X:%02X, status %02X", t[0], t[1], t[2], t[4] & 0x3F, t[5], t[6], clock_status());
+	say("  20%02X-%02X-%02X %02X:%02X:%02X, status %02X, mark %02X", t[0], t[1], t[2], t[4] & 0x3F, t[5], t[6] & 0x7F, clock_status(), t[6] & 0x80);	/* mark: seen on a black Omega without its battery, not on two with it. What sets and clears it is not known */
 	last = 0;
 	for(f = 0; f < 60 * 5; f++)	/* five seconds against the picture's 59.73 per second */
 	{
 		VBlankIntrWait(); clock_get(w);
-		if(w[6] != t[6])
+		if((w[6] ^ t[6]) & 0x7F)
 		{
-			u32 d = (from_bcd(w[6]) + 60 - from_bcd(t[6])) % 60;
+			u32 d = (from_bcd(w[6] & 0x7F) + 60 - from_bcd(t[6] & 0x7F)) % 60;
 			if(d != 1) odd++;
 			if(steps && (f - last < 50 || f - last > 70)) early++;
 			last = f; steps++; memcpy(t, w, 7);
@@ -686,7 +694,8 @@ static void t_clock(void)
 	if(!steps) { find(F_CLOCK_STOP, "no tick in 5 seconds"); end(2, ""); }
 	else if(odd || early > 1) { find(F_CLOCK_JUMP, "%lu jumps, %lu uneven", odd, early); end(2, ""); }
 	else if(!bcd(t[0], 99) || !bcd(t[1], 12) || !t[1] || !bcd(t[2], 31) || !t[2] || !bcd(t[4] & 0x3F, 23)) { find(F_CLOCK_DATE, "%02X-%02X-%02X", t[0], t[1], t[2]); end(1, ""); }
-	else if(from_bcd(t[0]) < 22) { find(F_CLOCK_UNSET, "20%02X-%02X-%02X", t[0], t[1], t[2]); end(1, "20%02X", t[0]); }	/* the first Omega DE came out in 2022 */
+	else if(clock_at_zero(t)) end(1, "2000");
+	else if(from_bcd(t[0]) < 22) { find(F_CLOCK_UNSET, "20%02X-%02X-%02X", t[0], t[1], t[2]); end(1, "20%02X", t[0]); }	/* the clock year is before this card existed */
 	else end(0, "");
 }
 static void light_and_rumble(void)
@@ -718,23 +727,24 @@ static void t_nor(void)
 }
 
 /* ---- what is wrong? ---- */
-enum { T_CARD = 1, T_LOADER = 2, T_KERNEL = 4, T_PSRAM = 8, T_SPACE = 16, T_SAVE = 32, T_STATE = 64, T_SD = 128, T_SDW = 256, T_CLOCK = 512, T_NOR = 1024, T_GAMES = 2048, T_SAVES = 4096, T_ALL = 8191, T_MEASURE = 8192, T_LIGHT = 16384 };
+enum { T_CARD = 1, T_LOADER = 2, T_KERNEL = 4, T_PSRAM = 8, T_SPACE = 16, T_SAVE = 32, T_STATE = 64, T_SD = 128, T_SDW = 256, T_CLOCK = 512, T_NOR = 1024, T_GAMES = 2048, T_SAVES = 4096, T_ALL = 8191, T_MEASURE = 8192, T_LIGHT = 16384, T_SLEEP = 32768 };
 static const struct { const char *name, *title, *under; u16 tests; } trouble[] = {	/* name: in the report */
 	{ "Check everything", "Check everything", "All parts, 1 minute", T_ALL },
-	{ "White screen, game won't start", "Won't start", "White or black screen", T_CARD | T_PSRAM | T_SD | T_SDW | T_GAMES },
+	{ "Game won't start", "Game won't start", "White or black screen", T_CARD | T_PSRAM | T_SD | T_SDW | T_GAMES },
 	{ "Saves get lost", "Saves get lost", "After switching off", T_CARD | T_SAVE | T_SD | T_SDW | T_SAVES },
-	{ "Freezes or wrong pictures", "Freezes", "Or wrong pictures", T_CARD | T_KERNEL | T_PSRAM },
-	{ "Save states go wrong", "Save states", "They load wrong", T_CARD | T_STATE | T_SD | T_SDW },
-	{ "Games on the Omega don't work", "Games on the Omega", "Omega storage (NOR): they stop", T_CARD | T_NOR },
-	{ "SD card trouble", "SD card trouble", "Errors, slow, maybe a fake", T_CARD | T_SD | T_SDW | T_SPACE | T_GAMES | T_SAVES },
-	{ "Clock, light or rumble", "Clock, light, rumble", "One of them does nothing", T_CARD | T_CLOCK | T_LIGHT },
-	{ "Can't update, safe mode", "Can't update", "Or stuck in safe mode", T_CARD | T_LOADER | T_KERNEL | T_SD },
+	{ "Game freezes", "Game freezes", "Or wrong pictures", T_CARD | T_KERNEL | T_PSRAM },
+	{ "Save states", "Save states", "They won't load right", T_CARD | T_STATE | T_SD | T_SDW },
+	{ "Installed games", "Installed games", "They won't start, or freeze", T_CARD | T_NOR },
+	{ "SD card problems", "SD card problems", "Errors, slow, maybe fake", T_CARD | T_SD | T_SDW | T_SPACE | T_GAMES | T_SAVES },
+	{ "Clock, light or rumble", "Clock, light, rumble", "One is not working", T_CARD | T_CLOCK | T_LIGHT },
+	{ "Can't update", "Can't update", "Or stuck in safe mode", T_CARD | T_LOADER | T_KERNEL | T_SD },
 	{ "Set the clock", "Set the clock", "Date and time for games", T_CARD },	/* set_clock, no test */
-	{ "Measure this Omega", "Measure this Omega", "For testing, 2 minutes", T_CARD | T_LOADER | T_PSRAM | T_MEASURE },	/* with the memory test: one run answers everything */
+	{ "Omega report", "Omega report", "For kernel makers, 2 minutes", T_CARD | T_LOADER | T_PSRAM | T_MEASURE },	/* with the memory test: one run answers everything */
+	{ "Sleep and start", "Sleep and start", "For kernel makers, 4 minutes", T_CARD | T_SLEEP },
 };
 #define SET_CLOCK 9	/* its place in trouble[] */
 /* left and right turn the pages, at most three choices on each: ten lines in one list read like a wall of text */
-static const struct { const char *title; u8 n, pick[3]; } page[] = { { "Everything", 1, { 0 } }, { "Games", 3, { 1, 3, 5 } }, { "Saves", 2, { 2, 4 } }, { "SD card", 1, { 6 } }, { "Omega", 3, { 7, 8, SET_CLOCK } }, { "Measure", 1, { SET_CLOCK + 1 } } };
+static const struct { const char *title; u8 n, pick[3]; } page[] = { { "Everything", 1, { 0 } }, { "Games", 3, { 1, 3, 5 } }, { "Saves", 2, { 2, 4 } }, { "SD card", 1, { 6 } }, { "Omega", 3, { 7, 8, SET_CLOCK } }, { "Report", 2, { SET_CLOCK + 1, SET_CLOCK + 2 } } };
 #define PAGES (sizeof page / sizeof *page)
 static void arrow(int right, u32 x, u32 y, u16 c)	/* 7 x 13 */
 {
@@ -762,9 +772,17 @@ static u32 run_from;	/* where this run begins in it */
    and the 1 becomes a 2 */
 #define PAST 24u
 static struct { u32 tests, found[2], spot[4]; } past[PAST]; static u32 pasts;
+static u32 past_clock; static char past_date[11];	/* the clock at the run before, 0 = there was none */
+static u32 clock_minutes(u32 y, u32 m, u32 d, u32 h, u32 i) { return ((((y * 13 + m) * 32 + d) * 24 + h) * 60 + i) + 1; }	/* only to tell which is later */
 static void past_line(const char *l)
 {
 	char *e; u32 v[7], i;
+	if(!strncmp(l, "card clock: 20", 14) && strlen(l) >= 28)	/* 20YY-MM-DD HH:MM */
+	{
+#define TWO(i) ((u32)(l[i] - '0') * 10 + (u32)(l[(i) + 1] - '0'))
+		past_clock = clock_minutes(TWO(14), TWO(17), TWO(20), TWO(23), TWO(26)); memcpy(past_date, l + 12, 10); past_date[10] = 0; return;
+#undef TWO
+	}
 	if(strncmp(l, "H 1 ", 4)) return;
 	for(l += 4, i = 0; i < 7; i++, l = e) { while(*l == ' ' || *l == ',') l++; v[i] = strtoul(l, &e, 16); if(e == l) return; }
 	if(pasts == PAST) { memmove(past, past + 1, sizeof past - sizeof *past); pasts--; }
@@ -773,7 +791,7 @@ static void past_line(const char *l)
 static void past_read(int longer)	/* longer: a longer look at the run before; its text stays where that one is */
 {
 	UINT n; u32 have = 0, i, a;
-	pasts = 0;
+	pasts = 0; past_clock = 0;
 	if(!sd_ok && f_mount(&fs, "", 1) != FR_OK) return;
 	if(f_open(&fil, REPORT_FILE, FA_READ) != FR_OK) { if(!longer) run_from = 0; return; }
 	if(!longer) run_from = f_size(&fil) > 200000 ? 0 : (u32)f_size(&fil);	/* above 200 KB it starts over */
@@ -798,6 +816,9 @@ static u32 save_report(void)	/* one file with every run in it, the newest last *
 	if(f_close(&fil) != FR_OK) r = FR_DISK_ERR;
 	return r == FR_OK;
 }
+void report_now(void) { (void)save_report(); }
+void report_back(void) { do report_n--; while(report_n && report[report_n - 1] != '\n'); report[report_n] = 0; }	/* takes the last line out again */
+void test_line(const char *name) { head("Sleep and start"); text(name, 22, 22 + row * 15, WHITE); }	/* the page was in use for something else */
 static int sd_blamed(void) { static const u8 f[] = { F_COPY, F_SD_NONE, F_SD_READ, F_SD_UNSTABLE, F_SD_WRITE, F_SD_FAKE, F_SD_FORMAT, F_SD_SPOT, F_SD_SLOW, F_SD_PAUSE }; u32 i; for(i = 0; i < sizeof f; i++) if(found[f[i]]) return 1; return 0; }
 static void wait_ab(const char *bar_text) { u16 k; box(0, 146, 240, 14, BAR); text(bar_text, 8, 147, WHITE); do k = key(); while(!(k & (KEY_A | KEY_B))); }
 static void start_page(void)
@@ -818,11 +839,12 @@ static int ask_space(void)	/* 1: test the free space too */
 /* what is still safe: only said when nothing in this run speaks against it */
 /* the text of a finding. Bad spots in lines of the chip get their own words: the chip itself is weak there */
 static const char *why_of(u32 f, u32 i) { static const char *const t[2] = { "a weak spot in the RAM chip", "itself, hardly dirt or battery" }; return f == F_PSRAM && mem.line ? t[i] : finding[f].why[i]; }
-static const char *fix_of(u32 f, u32 i) { static const char *const t[3] = { "Install favourites to Omega", "New Omega? Ask the seller", "Or repair: a new chip (S98)" }; return f == F_PSRAM && mem.line ? t[i] : finding[f].fix[i]; }
+/* the steps; one that begins with a space goes on with the one before. A RAM chip whose own lines are weak is not helped by cleaning */
+static const char *fix_of(u32 f, u32 i) { static const char *const t[4] = { "Install your games to the Omega", "Is it new? Ask for an exchange", "Or have the RAM replaced (chip S98)", 0 }; return i > 3 ? 0 : f == F_PSRAM && mem.line ? t[i] : finding[f].fix[i]; }
 static const char *safe_line(u32 i)
 {
 	const char *t = finding[i].safe;
-	if(t && strstr(t, "games on Omega") && (found[F_NOR] || found[F_GAME_CHIP])) t = SAVES;
+	if(t && strstr(t, "installed games") && (found[F_NOR] || found[F_GAME_CHIP])) t = SAVES;
 	if(!t || (strstr(t, "save") && (found[F_SAVE] || sd_blamed()))) return 0;
 	return save_ok && !strcmp(t, SAVES) ? "your saves: chip tested fine" : t;
 }
@@ -830,7 +852,7 @@ static const char *safe_line(u32 i)
 #define B(f) (1ull << (f))
 static const struct { unsigned long long family; u16 tests; } kin[] = {
 	{ B(F_PSRAM) | B(F_PSRAM_MOVE) | B(F_PSRAM_ALL) | B(F_PSRAM_FAST) | B(F_PSRAM_ONCE), T_PSRAM }, { B(F_KERNEL_CHIP), T_KERNEL }, { B(F_GAME_CHIP), T_CARD }, { B(F_COPY), T_SDW }, { B(F_SAVE), T_SAVE }, { B(F_STATE), T_STATE },
-	{ B(F_SD_NONE) | B(F_SD_READ) | B(F_SD_UNSTABLE) | B(F_SD_SPOT), T_SD }, { B(F_SD_SLOW), T_SD }, { B(F_SD_PAUSE), T_SDW }, { B(F_SD_WRITE), T_SDW }, { B(F_SD_FAKE), T_SD }, { B(F_CLOCK_STOP) | B(F_CLOCK_JUMP), T_CLOCK }, { B(F_NOR), T_NOR } };
+	{ B(F_SD_NONE) | B(F_SD_READ) | B(F_SD_UNSTABLE) | B(F_SD_SPOT), T_SD }, { B(F_SD_SLOW), T_SD }, { B(F_SD_PAUSE), T_SDW }, { B(F_SD_WRITE), T_SDW }, { B(F_SD_FAKE), T_SD }, { B(F_CLOCK_STOP) | B(F_CLOCK_JUMP), T_CLOCK }, { B(F_NOR), T_NOR }, { B(F_SLEEP), T_SLEEP } };
 #define KINS (sizeof kin / sizeof *kin)
 static u32 ran;	/* the tests of this run */
 static u32 kin_tests(int k) { return kin[k].family == B(F_SD_FAKE) && (ran & T_SPACE) ? T_SPACE : kin[k].tests; }	/* some fakes only show when the free space is written */
@@ -860,15 +882,15 @@ static const char *sure_line(u32 f)	/* 0: nothing to doubt */
 	if(finding[f].sure == FACT_) return 0;
 	if(finding[f].sure == MAYBE || k < 0) return "the cause is a guess";
 	n = seen_in(k, &of, &same, &last);
-	if(of < 2) { if(!k && mem.rounds && (mem.same || mem.line)) siprintf(t, "Likely: %lu of 3 rounds, same %s", mem.fails, mem.line ? "spots" : "place"); else return "Not certain yet: only one run"; }
-	else if(n == of) siprintf(t, "%s: %lu of %lu runs%s", n > 2 ? "Quite sure" : "Likely", n, of, same ? ", same place" : "");
-	else siprintf(t, "Comes and goes: %lu of %lu runs", n, of);
+	if(of < 2) { if(!k && mem.rounds && (mem.same || mem.line)) siprintf(t, "Seen %lu times in this check", mem.fails); else return "Seen in this check only"; }
+	else if(n == of) siprintf(t, "Seen in %lu of %lu checks%s", n, of, same ? ", same place" : "");
+	else siprintf(t, "Comes and goes: %lu of %lu checks", n, of);
 	return t;
 }
 static const char *gone_line(u32 *f)	/* found earlier, looked for again and not found this time */
 {
 	static char t[32]; u32 k, of, n; int same;
-	for(k = 0; k < KINS; k++) if((ran & kin_tests(k)) && !kin_found(k) && (n = seen_in(k, &of, &same, f)) != 0) { siprintf(t, "in %lu of %lu runs", n, of); return t; }
+	for(k = 0; k < KINS; k++) if((ran & kin_tests(k)) && !kin_found(k) && (n = seen_in(k, &of, &same, f)) != 0) { siprintf(t, "in %lu of %lu checks", n, of); return t; }
 	return 0;
 }
 static u32 in_order(u32 n)	/* the n-th finding, the bad ones first; 0 = no more */
@@ -883,44 +905,53 @@ static int last_page(const char *offer, const char *button)	/* 1: (START) was pr
 	box(0, 146, 240, 14, BAR); if(offer) { text(offer, 8, 131, BLUE); siprintf(t, "(A) Done   (START) %s", button); } else strcpy(t, "(A) Done");
 	text(t, 8, 147, WHITE); do k = key(); while(!(k & (KEY_A | KEY_B | (offer ? KEY_START : 0)))); return (k & KEY_START) != 0;
 }
-/* the summary: one page, two when something was found, never more. Everything else is in the report */
+/* one problem, one screen (it must say in simple words what is wrong and how to fix it): what is wrong, what you notice, what is
+   still fine, what to do, how often it was seen */
+static void problem(u32 f, u32 nr, u32 n)
+{
+	u32 y = 21, i, k; char t[48]; const char *l;
+	head("Card check"); if(n > 1) { siprintf(t, "Problem %lu of %lu", nr, n); text(t, 232 - strlen(t) * 6, 2, WHITE); }
+	text(finding[f].title, 8, y, colour_of(f)); y += 15;
+	for(i = 0; i < 2 && finding[f].see[i]; i++, y += 12) text(finding[f].see[i], 8, y, WHITE);
+	if((l = safe_line(f)) != 0) { siprintf(t, "Still fine: %s", l); text(t, 8, y, GREY); y += 12; }
+	y += 4; text("What to do", 8, y, BLUE); y += 13;
+	for(i = k = 0; fix_of(f, i); i++, y += 12) { l = fix_of(f, i); if(*l != ' ') { siprintf(t, "%lu", ++k); if(fix_of(f, 1)) text(t, 8, y, BLUE); } else l++; text(l, fix_of(f, 1) ? 20 : 8, y, WHITE); }
+}
+/* the result: nothing found: one page. One problem: its page. More: a list, then their pages. Everything else is in the report */
 static int results(u32 n, int saved, const char *offer, const char *button)
 {
-	u32 y, i, j, f, bottom = offer ? 126 : 142; char t[48]; const char *l;
+	u32 y, i, f; char t[48]; const char *l;
 	if(!n)
 	{
-		l = gone_line(&f); head("Result"); sign(0, 8, 24); text(l ? "Nothing found this time" : "Nothing wrong found", 24, 22, BLUE); y = 42;
+		l = gone_line(&f); head("Result"); sign(0, 8, 24); text(l ? "Nothing found this time" : "No problems found", 24, 22, BLUE); y = 42;
 		if(l) { y = pair("Before", finding[f].title, y, ORANGE); y = pair("", l, y, WHITE) + 4; }
 		if(sdf.size[0]) { siprintf(t, "%s, %s", sdf.format, sdf.size); y = pair("SD card", t, y, WHITE); if(sdf.read[0]) { siprintf(t, "reads %s", sdf.read); y = pair("", t, y, WHITE); } if(sdf.real[0]) y = pair("Fake?", sdf.real, y, WHITE); y += 4; }
-		if(!l) y = pair("Limit", "can't prove a card is good", y, WHITE);
+		if(!l) y = pair("Note", "some faults come and go", y, WHITE);
 		y = pair("Report", saved ? "CARDCHECK.TXT" : "none: SD card can't take it", y, saved ? WHITE : ORANGE);
 		return last_page(offer, button);
 	}
-	siprintf(t, "Result: %lu found", n); head(t);
-	for(y = 21, i = 0; (f = in_order(i)) != 0; i++)	/* what it is, what it means, how sure */
+	if(n > 1)
 	{
-		l = finding[f].sure == AGAIN ? sure_line(f) : 0;
-		if(y + (l ? 39 : 26) > 131) break;
-		sign(finding[f].level, 8, y + 2); text(finding[f].title, 24, y, colour_of(f)); strcpy(t, finding[f].see); if(t[0] >= 'a' && t[0] <= 'z') t[0] -= 32; text(t, 24, y + 13, WHITE); y += 26; if(l) { text(l, 24, y, RGB5(22,23,26)); y += 13; }
-		y += 5;
+		siprintf(t, "%lu problems found", n); head(t);
+		for(y = 26, i = 0; (f = in_order(i)) != 0 && y < 130; i++, y += 15) { sign(finding[f].level, 8, y + 2); text(finding[f].title, 24, y, colour_of(f)); }
+		if(i < n) { siprintf(t, "and %lu more", n - i); text(t, 24, y, GREY); }
+		if(!yes_no("(A) What to do   (B) Menu")) return 0;
 	}
-	if(i < n) { siprintf(t, "and %lu more: CARDCHECK.TXT", n - i); text(t, 24, y < 131 ? y : 131, GREY); }
-	else if((l = safe_line(in_order(0))) != 0) pair("Safe", l, 131, WHITE);
-	if(!yes_no("(A) What to do   (B) Menu")) return 0;
-	head("What to do");	/* the first one with all its steps; the others too when there are only two, else their first step */
-	for(y = 21, i = 0; (f = in_order(i)) != 0; i++)
+	for(i = 0; (f = in_order(i)) != 0; i++)
 	{
-		u32 lh = n > 2 ? 12 : 13, steps, more = i + 1 < n;
-		for(steps = 0; steps < 3 && fix_of(f, steps); steps++) ;
-		if(i && (n > 2 || y + 13 + steps * 13 > bottom)) steps = 1;
-		if(y + lh + steps * lh > bottom || (more && n > 3 && y + lh * (steps + 2) + 4 > bottom)) break;
-		text(finding[f].title, 8, y, colour_of(f)); y += lh;
-		for(j = 0; j < steps; j++, y += lh) { siprintf(t, "%lu", j + 1); if(steps > 1 || !i) text(t, 14, y, BLUE); text(fix_of(f, j), 28, y, WHITE); }
-		if(finding[f].tip[0] && n == 1) { y += 5; text("Tip", 8, y, BLUE); text(finding[f].tip[0], 32, y, WHITE); y += 13; if(finding[f].tip[1]) { text(finding[f].tip[1], 32, y, WHITE); y += 13; } }
-		y += lh - 9;
+		int last = i + 1 == n; problem(f, i + 1, n);
+		l = finding[f].sure == AGAIN ? sure_line(f) : 0; if(l && !(last && offer)) text(l, 8, 132, GREY);
+		if(last) return last_page(offer, button);
+		if(!yes_no("(A) Next problem   (B) Menu")) return 0;
 	}
-	if(i < n) { siprintf(t, "and %lu more: CARDCHECK.TXT", n - i); text(t, 8, y, GREY); }
-	return last_page(offer, button);
+	return 0;
+}
+/* A battery that is empty or out: the clock chip begins at 2000-01-01, midnight, whenever the power comes on (measured on a black Omega DE without its battery; its status byte says nothing about it). A clock that nobody ever set goes on counting through the nights, so it is far from there. Sure sign: earlier than
+   at the run before. Costs no time: the clock is read at every start anyway */
+static void clock_battery(const u8 c[7])
+{
+	if(!clock_at_zero(c) || found[F_CLOCK_STOP] || found[F_CLOCK_JUMP]) return;
+	if(past_clock > clock_minutes(0, 1, 1, 0, from_bcd(c[5]))) find(F_BATTERY, "was %s at the check before", past_date); else find(F_BATTERY, "20%02X-%02X-%02X %02X:%02X", c[0], c[1], c[2], c[4] & 0x3F, c[5]);
 }
 #define DONE (*(vu32 *)0x0203FFF0)	/* for the tests: 1 while the tests run, "DONE" when the report is written */
 static u32 again;	/* tests to do once more, because a fault that comes and goes was found */
@@ -932,7 +963,7 @@ static int run(u32 pick)	/* 1: once more, or longer */
 	space = space_ok; ran = space ? t : t & ~T_SPACE;
 	DONE = 1; memset(found, 0, sizeof found); memset(&sdf, 0, sizeof sdf); clock_run(); began = ticks(); if(!longer) report_n = 0; else say(""); row = 0; psram_ok = -1; sd_ok = 0; save_ok = 0; memset(&mem, 0, sizeof mem);
 	clock_get(c); if(!longer) games_all = 1;
-	say("EZ-Flash Omega card check " VERSION); say("%s%s", trouble[pick].name, longer ? ", a longer look" : again ? ", once more" : ""); say("card clock: 20%02X-%02X-%02X %02X:%02X", c[0], c[1], c[2], c[4] & 0x3F, c[5]); say("");
+	say("EZ-Flash Omega card check " VERSION); say("%s%s", trouble[pick].name, longer ? ", a longer look" : again ? ", once more" : ""); say("card clock: 20%02X-%02X-%02X %02X:%02X:%02X, mark %02X", c[0], c[1], c[2], c[4] & 0x3F, c[5], c[6] & 0x7F, c[6] & 0x80); say("");
 	head(trouble[pick].title);
 	t_card();
 	if(t & T_LOADER) t_loader();
@@ -942,22 +973,23 @@ static int run(u32 pick)	/* 1: once more, or longer */
 	if(t & T_STATE) t_state();
 	if(t & T_MEASURE) { t_sd_find(); measure(); }
 	if(t & T_LIGHT) light_and_rumble();
+	if(t & T_SLEEP) { u32 w; t_sd_find(); past_read(0); report_now(); w = (u32)sleep_test(); if(w) find(F_SLEEP, "%lu wrong words", w); }	/* saved after every step: the console starts anew in there */
 	if(t & T_SD) { t_sd_find(); t_sd_read(); t_sd_fake(); }
 	if(t & T_GAMES) t_games();
 	if(t & T_SAVES) t_saves();
 	if(t & T_SDW) t_sd_write(space);
 	if(t & T_CLOCK) t_clock();
 	if(t & T_NOR) t_nor();
-	past_read(longer);
+	if(!(t & T_SLEEP)) past_read(longer);
+	if(card.sure) clock_battery(c);
 	for(i = 1; i < F_COUNT; i++) n += found[i];
-	say(""); say("RESULT: %lu thing(s) found", n);
+	say(""); say("RESULT: %lu problem(s) found", n);
 	for(i = 1; i < F_COUNT; i++) if(found[i])
 	{
 		u32 j; const char *t; say(""); say("%s %s: %s", finding[i].level == BAD ? "BAD " : "LOOK", finding[i].title, detail[i]);
-		say("  You may see: %s", finding[i].see); if((t = safe_line(i))) say("  Still safe:  %s", t);
-		say("  Why:         %s%s%s", why_of(i, 0), why_of(i, 1) ? " " : "", why_of(i, 1) ? why_of(i, 1) : ""); if((t = sure_line(i))) say("  Sure?        %s", t);
-		for(j = 0; j < 3 && fix_of(i, j); j++) say("  %lu. %s", j + 1, fix_of(i, j));
-		if(finding[i].tip[0]) say("  Tip: %s %s", finding[i].tip[0], finding[i].tip[1] ? finding[i].tip[1] : "");
+		say("  What it does: %s%s%s", finding[i].see[0], finding[i].see[1] ? " " : "", finding[i].see[1] ? finding[i].see[1] : ""); if((t = safe_line(i))) say("  Still fine:   %s", t);
+		say("  Why:          %s%s%s", why_of(i, 0), why_of(i, 1) ? " " : "", why_of(i, 1) ? why_of(i, 1) : ""); if((t = sure_line(i))) say("  How sure:     %s", t);
+		{ u32 k = 0; for(j = 0; fix_of(i, j); j++) if(fix_of(i, j)[0] == ' ') { report_n -= 2; say("%s", fix_of(i, j)); } else say("  %lu. %s", ++k, fix_of(i, j)); }
 	}
 	{ u32 f; const char *g = gone_line(&f); if(g) { say(""); say("BEFORE %s: %s, not this time", finding[f].title, g); } }
 	if(sdf.any) { say(""); say("SD card: %s", sd_blamed() ? "could be the problem" : "probably not the problem"); }
@@ -973,10 +1005,10 @@ static int run(u32 pick)	/* 1: once more, or longer */
 	/* is there a reason to look again, or longer? Only then it is offered: a fact stays a fact, however often one looks */
 	for(again = 0, i = 0; i < KINS; i++) if((kin_found(i) || ((ran & kin_tests(i)) && seen_in(i, &of, &same, &last))) && (seen_in(i, &of, &same, &last), of < 3)) again |= kin_tests(i);
 	if(again & (T_SDW | T_SPACE)) again |= T_SD | T_SDW;
-	if(!longer && sd_ok && !found[F_SD_SPOT] && !found[F_SD_FAKE] && (sd_retries || found[F_SD_READ] || found[F_SD_UNSTABLE] || found[F_SD_SLOW] || found[F_SD_PAUSE])) { next = 1; offer = "Look longer to be surer (3 minutes)"; button = "Longer"; again = 0; }
-	else if(again) { next = 3; offer = again & T_PSRAM ? "Run it again to be surer (1 minute)" : "Run again to be surer (20 seconds)"; button = "Again"; }
-	else if(!longer && !n && sd_ok && (t & (T_SPACE | T_SAVES)) && t != T_ALL) { next = 1; offer = "Look longer to be surer (3 minutes)"; button = "Longer"; }
-	else if(!longer && !n && (t & T_KERNEL) && (t & T_PSRAM) && t != T_ALL) { next = 2; offer = "Look longer to be surer (2 minutes)"; button = "Longer"; }
+	if(!longer && sd_ok && !found[F_SD_SPOT] && !found[F_SD_FAKE] && (sd_retries || found[F_SD_READ] || found[F_SD_UNSTABLE] || found[F_SD_SLOW] || found[F_SD_PAUSE])) { next = 1; offer = "Check longer to be sure (3 minutes)"; button = "Longer"; again = 0; }
+	else if(again) { next = 3; offer = again & T_PSRAM ? "Check again to be sure (1 minute)" : "Check again to be sure (20 seconds)"; button = "Again"; }
+	else if(!longer && !n && sd_ok && (t & (T_SPACE | T_SAVES)) && t != T_ALL) { next = 1; offer = "Check longer to be sure (3 minutes)"; button = "Longer"; }
+	else if(!longer && !n && (t & T_KERNEL) && (t & T_PSRAM) && t != T_ALL) { next = 2; offer = "Check longer to be sure (2 minutes)"; button = "Longer"; }
 	long_sd = long_mem = 0;
 	wait_ab(n ? "(A) What was found" : "(A) Result");
 	if(!results(n, saved, offer, button)) { again = 0; return 0; }
@@ -1027,13 +1059,19 @@ static void set_clock(void)
 	if(i && t[6]) { pair("Games", "read it when they start", 58, WHITE); } else pair("Could be", "its battery or crystal", 58, WHITE);
 	wait_ab("(A) Done");
 }
+u8 cart_header[0xC0]; int cart_logo;	/* for sleep.c */
 int main(void)
 {
 	u32 pick, i; u16 k; char s[48];
+	for(i = 0; i < 0xC0; i++) cart_header[i] = ((vu16 *)0x08000000)[i / 2] >> (i & 1) * 8;
+	cart_logo = cart_header[4] == 0x24 && cart_header[5] == 0xFF && cart_header[0xAC] == 'C' && cart_header[0xAD] == 'C' && cart_header[0xB2] == 0x96;	/* over the cable there is another game */
 	/* A kernel may have changed the address of the interrupt handler inside this program (its in-game menu and cheats hang on there) and sit in the
 	   card's memory, which goes away when the card changes to its menu mode. So the handler goes in by an address the kernel can't have found. */
 	vu32 top = 0x03008000; REG_IME = 0; first_waitcnt = REG_WAITCNT; irqInit(); *(vu32 *)(top - 4) = (u32)IntrMain;
 	irqEnable(IRQ_VBLANK); REG_IME = 1; REG_WAITCNT = 0; SetMode(MODE_3 | BG2_ON); setRepeat(20, 5);
+#ifdef ALL_PAGES	/* for reading: every problem's screen, one after the other */
+	for(i = 1; i < F_COUNT; i++) { problem(i, 1, 1); yes_no("(A) What to do   (B) Menu"); }
+#endif
 	head("Card check " VERSION); text("Looking which Omega this is ...", 8, 30, WHITE);
 	if(!card_find())
 	{

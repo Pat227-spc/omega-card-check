@@ -298,7 +298,7 @@ typedef enum {
 
 
 
-#if OMEGA_RESULT_CHECK	/* optional: warn when a result is dropped */
+#if OMEGA_RESULT_CHECK	/* a build that warns at every FatFs call whose result is dropped */
 #define FFRES __attribute__((warn_unused_result))
 #else
 #define FFRES
@@ -318,20 +318,20 @@ FFRES FRESULT f_sync (FIL* fp);											/* Flush cached data of the writing fi
 FFRES FRESULT f_opendir (DIR* dp, const TCHAR* path);						/* Open a directory */
 FFRES FRESULT f_closedir (DIR* dp);										/* Close an open directory */
 FFRES FRESULT f_readdir (DIR* dp, FILINFO* fno);							/* Read a directory item */
-FRESULT f_nextnamed (DIR* dp, FILINFO* fno, const TCHAR* base, UINT n);	/* next item named "<first n bytes of base>.<anything>" */
+FRESULT f_nextnamed (DIR* dp, FILINFO* fno, const TCHAR* base, UINT n);	/* the next item named "<first n bytes of base>.<anything>" */
 FFRES FRESULT f_findfirst (DIR* dp, FILINFO* fno, const TCHAR* path, const TCHAR* pattern);	/* Find first file */
 FFRES FRESULT f_findnext (DIR* dp, FILINFO* fno);							/* Find next file */
-FFRES FRESULT f_read_cluster_chain (FATFS* fs, DWORD sclust, FSIZE_t fsize, BYTE* buff, UINT btr, BYTE* bounce);	/* read only */
+FFRES FRESULT f_read_cluster_chain (FATFS* fs, DWORD sclust, FSIZE_t fsize, BYTE* buff, UINT btr, BYTE* bounce);	/* read-only starting at a given cluster */
 FFRES FRESULT f_mkdir (const TCHAR* path);								/* Create a sub directory */
 FFRES FRESULT f_unlink (const TCHAR* path);								/* Delete an existing file or directory */
-FFRES FRESULT f_get_sclust (const TCHAR* path, DWORD* sclust);
-FFRES FRESULT f_unlink_entry (const TCHAR* path);			/* removes the entry only, the chain stays */
-FFRES FRESULT f_purge_torn (const TCHAR* path, UINT* n);		/* exFAT: delete half-written entry sets in one folder */
+FFRES FRESULT f_get_sclust (const TCHAR* path, DWORD* sclust);	/* repair after a power cut */
+FFRES FRESULT f_unlink_entry (const TCHAR* path);			/* entry only, chain kept */
+FFRES FRESULT f_purge_torn (const TCHAR* path, UINT* n);		/* exFAT: delete torn entry sets in one folder */
 #ifndef OMEGA_SECTJNL
-#define OMEGA_SECTJNL 1	/* optional sector journal; -DOMEGA_SECTJNL=0 turns it off */
+#define OMEGA_SECTJNL 1	/* on by default; -DOMEGA_SECTJNL=0 turns it off */
 #endif
 #if OMEGA_SECTJNL
-FFRES FRESULT f_sectjnl_open (UINT* replayed);			/* optional sector journal */
+FFRES FRESULT f_sectjnl_open (UINT* replayed);			/* metadata write-ahead record */
 #endif
 FFRES FRESULT f_rename (const TCHAR* path_old, const TCHAR* path_new);	/* Rename/Move a file or directory */
 FFRES FRESULT f_stat (const TCHAR* path, FILINFO* fno);					/* Get file status */

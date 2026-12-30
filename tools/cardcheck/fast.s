@@ -105,3 +105,57 @@ game_resume:
 	.align	2
 game_keep:
 	.space	516
+@ u32 *line_seen(void) : keeps the whole console in the Omega's RAM (sleep.c: console_keep), starts the console from the beginning of its BIOS, and comes back through
+@ tiny_game with what that saw: line, status, rounds until the next line
+	.section .iwram, "ax", %progbits
+	.global	line_seen
+	.type	line_seen, %function
+line_seen:
+	stmfd	sp!, {r4-r11, lr}
+	ldr	r0, =game_keep
+	str	sp, [r0]
+	ldr	r0, =console_keep
+	mov	lr, pc
+	bx	r0
+	swi	0x260000
+1:	b	1b
+	.global	line_back
+line_back:				@ from tiny_game: r8-r10 = what it saw
+	ldr	r0, =game_keep
+	ldr	sp, [r0], #4
+	stmia	r0, {r8-r10}
+	ldmfd	sp!, {r4-r11, lr}
+	bx	lr
+	.pool
+@ lies at 0x080000C0 then. The first thing that the console does in it is to look at the line
+	.section .rodata
+	.align	2
+	.global	tiny_game
+tiny_game:
+	mov	r0, #0x04000000
+	ldrh	r8, [r0, #6]
+	ldrh	r9, [r0, #4]
+	mov	r10, #0
+1:	ldrh	r1, [r0, #6]
+	add	r10, r10, #1
+	cmp	r1, r8
+	beq	1b
+	mov	r1, #0
+	str	r1, [r0, #0x208]
+	add	r2, r0, #0xD4		@ DMA 3
+	mov	r3, #0x08000000
+	add	r3, r3, #0x100000	@ KEEP
+	mov	r4, #0x02000000
+	mov	r5, #0x84000000		@ on, 32 bits, 0 = 65536 words
+	stmia	r2, {r3-r5}
+	ldr	r1, [r2, #8]
+	add	r3, r3, #0x40000
+	mov	r4, #0x03000000
+	add	r5, r5, #0x2000
+	stmia	r2, {r3-r5}
+	ldr	r1, [r2, #8]
+	ldr	r1, 2f
+	bx	r1
+2:	.word	line_back
+	.global	tiny_game_end
+tiny_game_end:

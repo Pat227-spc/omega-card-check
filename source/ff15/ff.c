@@ -24,7 +24,16 @@
 #include "diskio.h"		/* Declarations of device I/O functions */
 
 #if OMEGA_SECTJNL
-/* Optional sector journal, off in this build */
+/* one-sector write-ahead record for metadata (FAT, folder, exFAT bitmap sectors: everything that goes
+   through sync_window). Before such a sector is written, its new content goes to sector 0 of /SYSTEM/MXSECT.JNL
+   and a header {magic, seq, target LBA, CRC of the content, CRC of the header} to sector 1; then the target is
+   written. A power cut that leaves the target torn, erased or zeroed is undone at the next boot by f_sectjnl_open,
+   which rewrites the target from the record. The record is disarmed (header zeroed) before any other kind of write
+   that covers the target sector (file data, a new folder cluster being cleared), because file data landing on that
+   sector must not be undone, and at the end of every sync. writes that do not touch the target leave the record
+   armed (a later metadata write replaces it anyway), the content and the header go out as one 2-sector write (a
+   torn pair fails the content CRC the header carries and is ignored; the target was not yet touched), and the CRC
+   is table-driven (same CRC-32, about 10x faster): settings saves were 2.5x the SD writes and ~0.6 s slower. */
 #define SJ_DW_COVERS(s, c, t) ((t) >= (s) && (t) - (s) < (LBA_t)(c))
 #if defined(__arm__)
 #define OMEGA_SBSS __attribute__((section(".sbss")))	/* EWRAM: keeps IWRAM free */
@@ -33,19 +42,20 @@
 #endif
 static LBA_t sj_lba;		/* sector 0 of the record (0 = off) */
 static BYTE sj_armed, sj_pdrv;
-static LBA_t sj_tgt;
+static LBA_t sj_tgt;		/* the armed record's target */
 static DWORD sj_seq;
 static DRESULT sj_raw (BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count) { return disk_write(pdrv, buff, sector, count); }
 static DRESULT sj_dw (BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count);
 #define disk_write(p, b, s, c) sj_dw(p, b, s, c)
 #endif
-/* Functions run for every entry of a folder listing are placed in IWRAM on the GBA */
+/* the functions a folder listing runs for every entry live in IWRAM on the GBA. From the cart ROM
+   they were most of the 2.4 s a 2,048-file folder took to read (PC-sampling profile). Same code, other place. */
 #if defined(__arm__)
 #define FF_HOT __attribute__((section(".iwram"), long_call))
 #else
 #define FF_HOT
 #endif
-#if FF_FS_RPATH >= 1	/* Current folder as a string; EWRAM, empty = root */
+#if FF_FS_RPATH >= 1	/* the current folder as a string (see omega_cwd_update); EWRAM, empty = root */
 static TCHAR omega_cwd[FF_MAX_LFN * 2 + 2] __attribute__((section(".sbss")));
 static TCHAR omega_cwd_tmp[FF_MAX_LFN * 2 + 2] __attribute__((section(".sbss")));
 static BYTE omega_cwd_bad __attribute__((section(".sbss")));
@@ -1096,15 +1106,17 @@ static DWORD sj_crc (const BYTE* p, UINT n)
 	while (n--) c = (c >> 8) ^ sj_tab[(c ^ *p++) & 0xFF];
 	return ~c;
 }
-static BYTE sj_blk[1024] OMEGA_SBSS;
+static BYTE sj_blk[1024] OMEGA_SBSS;	/* record content (sector 0) and header (sector 1), written as one */
 #define sj_hdr (sj_blk + 512)
-static BYTE sj_old[512] OMEGA_SBSS;
-static DWORD sj_volkey;
-static DRESULT sj_record (FATFS* fs)
+static BYTE sj_old[512] OMEGA_SBSS;	/* the target's content before the write (only its CRC is kept) */
+static DWORD sj_volkey;			/* this volume's serial + geometry, set at mount */
+/* header: 0 magic, 4 seq, 8/12 target LBA, 16 CRC of the new content, 20 CRC of the target's old content,
+   24 the record's own LBA, 28 volume key, 32 CRC of bytes 0..31 */
+static DRESULT sj_record (FATFS* fs)	/* content, then header; the target is written by the caller */
 {
 	DRESULT r;
 	DWORD oldcrc = 0xFFFFFFFF;
-	if (disk_read(fs->pdrv, sj_old, fs->winsect, 1) == RES_OK) oldcrc = sj_crc(sj_old, 512);
+	if (disk_read(fs->pdrv, sj_old, fs->winsect, 1) == RES_OK) oldcrc = sj_crc(sj_old, 512);	
 	memcpy(sj_blk, fs->win, 512);
 	memset(sj_hdr, 0, 512);
 	st_dword(sj_hdr + 0, SJ_MAGIC); st_dword(sj_hdr + 4, ++sj_seq);
@@ -1117,14 +1129,14 @@ static DRESULT sj_record (FATFS* fs)
 	st_dword(sj_hdr + 24, (DWORD)sj_lba);
 	st_dword(sj_hdr + 28, sj_volkey);
 	st_dword(sj_hdr + 32, sj_crc(sj_hdr, 32));
-	sj_armed = 0;
+	sj_armed = 0;	/* the old header is being overwritten: armed again only when the new pair is down */
 	r = sj_raw(fs->pdrv, sj_blk, sj_lba, 2);
 	if (r == RES_OK) { sj_armed = 1; sj_pdrv = fs->pdrv; sj_tgt = fs->winsect; }
 	return r;
 }
-static DRESULT sj_dw (BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count)
+static DRESULT sj_dw (BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count)	/* every write that isn't sync_window's */
 {
-	if (sj_armed && pdrv == sj_pdrv && SJ_DW_COVERS(sector, count, sj_tgt)) {
+	if (sj_armed && pdrv == sj_pdrv && SJ_DW_COVERS(sector, count, sj_tgt)) {	/* only a write over the target disarms */
 		DRESULT r;
 		memset(sj_hdr, 0, 512);
 		r = sj_raw(pdrv, sj_hdr, sj_lba + 1, 1);
@@ -1136,13 +1148,19 @@ static DRESULT sj_dw (BYTE pdrv, const BYTE* buff, LBA_t sector, UINT count)
 #endif
 
 #if OMEGA_SECTJNL
+/* replay at mount, before anything else can write (if a record is left armed by a failed write, then
+   other writes, then a later replay put an old folder sector back). A record is replayed only when all hold:
+   it is whole (magic, header CRC, its own LBA), it belongs to this volume (serial + geometry), its content is whole,
+   and the target now reads all 0x00 or all 0xFF (the erased/zeroed sector the record exists for; clean and
+   half-written cuts are safe without it) while it did not before our write (old-content CRC). Anything else is
+   left alone. A whole record is then retired either way. */
 static void sj_replay (FATFS* fs)
 {
 	LBA_t a = fs->database + (LBA_t)(fs->n_fatent - 2) * fs->csize - 2, t;
 	UINT i;
 	BYTE all0 = 1, allF = 1;
 	sj_lba = 0; sj_armed = 0;
-	if (disk_read(fs->pdrv, sj_old, fs->volbase, 1) != RES_OK) return;
+	if (disk_read(fs->pdrv, sj_old, fs->volbase, 1) != RES_OK) return;	/* the volume key */
 	{
 		BYTE k[16];
 		DWORD serial = fs->fs_type == FS_EXFAT ? ld_dword(sj_old + 100) : fs->fs_type == FS_FAT32 ? ld_dword(sj_old + 67) : ld_dword(sj_old + 39);
@@ -1165,9 +1183,9 @@ static void sj_replay (FATFS* fs)
 				sj_raw(fs->pdrv, fs->win, t + fs->fsize, 1);
 		}
 	}
-	fs->winsect = (LBA_t)0 - 1; fs->wflag = 0;
+	fs->winsect = (LBA_t)0 - 1; fs->wflag = 0;	/* the window was borrowed */
 	memset(sj_hdr, 0, 512);
-	(void)sj_raw(fs->pdrv, sj_hdr, a + 1, 1);
+	(void)sj_raw(fs->pdrv, sj_hdr, a + 1, 1);	/* retire it */
 }
 #endif
 
@@ -1255,6 +1273,8 @@ static FRESULT sync_fs (	/* Returns FR_OK or FR_DISK_ERR */
 			fs->fsi_flag = 0;
 		}
 #if OMEGA_SECTJNL
+		/* the operation is complete on the card: the record must not outlive it (a PC could change
+		   that sector before the next boot, and a stale record would undo the change) */
 		if (sj_armed && fs->pdrv == sj_pdrv) {
 			memset(sj_hdr, 0, 512);
 			if (sj_raw(fs->pdrv, sj_hdr, sj_lba + 1, 1) != RES_OK) res = FR_DISK_ERR; else sj_armed = 0;
@@ -2467,7 +2487,10 @@ FF_HOT static FRESULT dir_read (
 					if (res == FR_OK) {
 						dp->obj.attr = fs->dirbuf[XDIR_Attr] & AM_MASK;	/* Get attribute */
 					}
-					/* A half-written exFAT entry block is skipped like a deleted entry; a disk error still stops */
+					/* an entry block a power cut left half-written (its first entry is on the card,
+					   the rest or its checksum is not) used to stop every listing and lookup in the folder with
+					   FR_INT_ERR, so no file could be made or found there again (FAT32 skips a torn LFN the same
+					   way). It is now skipped like a deleted entry; a disk error still stops. */
 					if (res != FR_INT_ERR) break;
 					res = dir_sdi(dp, dp->blk_ofs);	/* back to the block's first entry; the loop goes past it */
 					if (res != FR_OK) break;
@@ -2767,7 +2790,7 @@ FF_HOT static void get_fileinfo (
 #endif
 
 
-	fno->fclust = 0;
+	fno->fclust = 0;	
 	fno->fname[0] = 0;			/* Invaidate file info */
 	if (dp->sect == 0) return;	/* Exit if read pointer has reached end of directory */
 
@@ -3606,13 +3629,13 @@ static FRESULT mount_volume (	/* FR_OK(0): successful, !=0: an error occurred */
 		fs->n_fats = fs->win[BPB_NumFATsEx];			/* Number of FATs */
 		if (fs->n_fats != 1) return FR_NO_FILESYSTEM;	/* (Supports only 1 FAT) */
 
-		if (fs->win[BPB_SecPerClusEx] > 15) return FR_NO_FILESYSTEM;	/* shift past 15 is out of range for WORD csize */
+		if (fs->win[BPB_SecPerClusEx] > 15) return FR_NO_FILESYSTEM;	/* (shift past 15 is out of range for WORD csize, and >= 32 is undefined in C) */
 		fs->csize = 1 << fs->win[BPB_SecPerClusEx];		/* Cluster size */
 		if (fs->csize == 0)	return FR_NO_FILESYSTEM;	/* (Must be 1..32768 sectors) */
 
 		nclst = ld_dword(fs->win + BPB_NumClusEx);		/* Number of clusters */
 		if (nclst > MAX_EXFAT) return FR_NO_FILESYSTEM;	/* (Too many clusters) */
-		if (nclst == 0) return FR_NO_FILESYSTEM;		/* cf. CVE-2026-6683: zero clusters */
+		if (nclst == 0) return FR_NO_FILESYSTEM;		/* (zero clusters makes n_fatent-2 == 0) */
 		fs->n_fatent = nclst + 2;
 
 		/* Boundaries and Limits */
@@ -3654,7 +3677,7 @@ static FRESULT mount_volume (	/* FR_OK(0): successful, !=0: an error occurred */
 
 		fasize = ld_word(fs->win + BPB_FATSz16);		/* Number of sectors per FAT */
 		if (fasize == 0) fasize = ld_dword(fs->win + BPB_FATSz32);
-		if (fasize == 0 || fasize >= 0x00800000) return FR_NO_FILESYSTEM;	/* cf. CVE-2026-6682: zero or absurd FAT size */
+		if (fasize == 0 || fasize >= 0x00800000) return FR_NO_FILESYSTEM;	/* (a zero or absurd FAT size; 0x800000 sectors > any legal FAT32 FAT, and keeps fasize * 2 + nrsv from wrapping) */
 		fs->fsize = fasize;
 
 		fs->n_fats = fs->win[BPB_NumFATs];				/* Number of FATs */
@@ -3693,7 +3716,7 @@ static FRESULT mount_volume (	/* FR_OK(0): successful, !=0: an error occurred */
 			if (ld_word(fs->win + BPB_FSVer32) != 0) return FR_NO_FILESYSTEM;	/* (Must be FAT32 revision 0.0) */
 			if (fs->n_rootdir != 0) return FR_NO_FILESYSTEM;	/* (BPB_RootEntCnt must be 0) */
 			fs->dirbase = ld_dword(fs->win + BPB_RootClus32);	/* Root directory start cluster */
-			if (fs->dirbase < 2 || fs->dirbase >= fs->n_fatent) return FR_NO_FILESYSTEM;	/* root cluster out of range */
+			if (fs->dirbase < 2 || fs->dirbase >= fs->n_fatent) return FR_NO_FILESYSTEM;	/* (root cluster out of range) */
 			szbfat = fs->n_fatent * 4;					/* (Needed FAT size) */
 		} else {
 			if (fs->n_rootdir == 0)	return FR_NO_FILESYSTEM;	/* (BPB_RootEntCnt must not be 0) */
@@ -3743,7 +3766,7 @@ static FRESULT mount_volume (	/* FR_OK(0): successful, !=0: an error occurred */
 	omega_cwd[0] = 0; omega_cwd_bad = 0;	/* root */
 #if OMEGA_SECTJNL
 #if OMEGA_SECTJNL
-	sj_replay(fs);
+	sj_replay(fs);	/* replay a cut write's record now, before anything else writes; recording stays off until f_sectjnl_open */
 #endif
 #endif
 #endif
@@ -4417,7 +4440,13 @@ FRESULT f_chdrive (
 
 
 
-/* exFAT has no way up the folder tree, so f_chdir also keeps the path as a string for f_getcwd */
+/* FatFs cannot walk up an exFAT directory tree, so f_getcwd on exFAT always gave "/".
+   The kernel saves and restores its folder with f_getcwd/f_chdir, and the save journal resolves a
+   relative .sav name with it: on an exFAT card every save write failed ("Make save error") and the
+   folder was lost after a thumbnail load. f_chdir now also keeps the path as a string (absolute or
+   relative to the last one; "." and ".." handled), and f_getcwd returns that string on exFAT.
+   FAT volumes keep the original walk. A path too long for the string marks it unknown and f_getcwd
+   then fails (FR_NOT_ENOUGH_CORE) rather than returning a wrong folder. */
 #if FF_FS_RPATH >= 1
 static void omega_cwd_update (const TCHAR* path)
 {
@@ -4503,7 +4532,7 @@ FRESULT f_chdir (
 		}
 		FREE_NAMBUF();
 		if (res == FR_NO_FILE) res = FR_NO_PATH;
-		if (res == FR_OK) omega_cwd_update(path0);
+		if (res == FR_OK) omega_cwd_update(path0);	
 #if FF_STR_VOLUME_ID == 2	/* Also current drive is changed if in Unix style volume ID */
 		if (res == FR_OK) {
 			for (i = FF_VOLUMES - 1; i && fs != FatFs[i]; i--) ;	/* Set current drive */
@@ -4918,8 +4947,9 @@ FF_HOT FRESULT f_readdir (
 
 
 #if FF_USE_LFN
-/* Next item in the folder whose name starts with the first n bytes of 'base' (any case) and a '.'; an empty name when there is none.
-   An item without a long name always comes back: the caller compares */
+/* the next item in the folder whose name starts with the first n bytes of 'base' (any case) and a '.'; no more: an
+   empty name. Like f_readdir, but a name that does not fit is not converted, so a look through a folder with hundreds of files costs about as much as one f_open
+   that finds nothing. An item without a long name comes back always: the caller compares */
 FRESULT f_nextnamed (DIR* dp, FILINFO* fno, const TCHAR* base, UINT n)
 {
 	FRESULT res;
@@ -5300,9 +5330,13 @@ FRESULT f_unlink (
 
 
 /*-----------------------------------------------------------------------*/
-/* Extra file helpers                                                    */
+/* power-cut repair helpers                           */
 /*-----------------------------------------------------------------------*/
-/* f_get_sclust reports the first cluster of a file; f_unlink_entry removes a name and leaves the clusters */
+/* A power cut inside f_rename can leave two directory entries that share
+   one cluster chain (the new entry is written, the old one not yet
+   removed). f_unlink on either would free the chain under the other.
+   f_get_sclust reports a file's first cluster so the two can be matched;
+   f_unlink_entry removes one name and leaves the clusters to the other. */
 FRESULT f_get_sclust (
 	const TCHAR* path,
 	DWORD* sclust
@@ -5372,6 +5406,14 @@ FRESULT f_unlink_entry (
 
 
 #if OMEGA_SECTJNL
+/* the record lives in the last two sectors of the data area (content, then header), owned by
+   /SYSTEM/MXSECT.JNL. Its place is computed from the boot sector alone, so a power cut that wiped a folder
+   sector (even /SYSTEM's) can still be undone. The header holds its own LBA, a sequence number and two CRCs, so
+   other data that happens to sit there is never taken for a record.
+   f_sectjnl_open: replay a valid record, then make sure the file owns those two sectors (it is made there on
+   first use) and turn recording on for this mount. Call once after mounting, before any other write
+   (FileTxn_Recover does). *replayed = 1 if a sector was restored. FR_DENIED = the end of the card is taken by
+   another file: recording stays off (everything works as before, without this protection). */
 static LBA_t sj_end (FATFS* fs) { return fs->database + (LBA_t)(fs->n_fatent - 2) * fs->csize; }
 FRESULT f_sectjnl_open (
 	UINT* replayed
@@ -5393,18 +5435,21 @@ FRESULT f_sectjnl_open (
 	sj_lba = 0; sj_armed = 0;
 	e = sj_end(fs); a = e - 2;
 	if (fs->wflag) { res = sync_window(fs); if (res != FR_OK) return res; }
+	/* 1. replay: done at mount (sj_replay) */
+	/* 2. the file must own the last two sectors */
 	want = (DWORD)((a - fs->database) / fs->csize) + 2;		/* cluster holding sector a */
 	res = f_open(&f, _T("/SYSTEM/MXSECT.JNL"), FA_READ | FA_WRITE | FA_OPEN_ALWAYS);
 	if (res != FR_OK) return res;
 	cl = f.obj.sclust;
 	if (cl != want || f_size(&f) != (FSIZE_t)(e - a) * 512 + (FSIZE_t)(a - clst2sect(fs, want)) * 512) {
-		FSIZE_t lead = (FSIZE_t)(a - clst2sect(fs, want)) * 512;
+		/* (re)make it at the end: empty it, point the allocator just before 'want', write the sectors */
+		FSIZE_t lead = (FSIZE_t)(a - clst2sect(fs, want)) * 512;	/* sectors of that cluster before 'a' */
 		UINT k;
 		res = f_lseek(&f, 0);
 		if (res == FR_OK) res = f_truncate(&f);
 		if (res == FR_OK) res = f_sync(&f);
 		if (res == FR_OK) {
-			fs->last_clst = (FF_FS_EXFAT && fs->fs_type == FS_EXFAT) ? want : want - 1;
+			fs->last_clst = (FF_FS_EXFAT && fs->fs_type == FS_EXFAT) ? want : want - 1;	/* exFAT's search starts at the hint, FAT's one past it */
 			for (k = 0; res == FR_OK && k < (UINT)(lead / 512) + 2; k++) res = f_write(&f, z, 512, &bw);
 			if (res == FR_OK) res = f_sync(&f);
 		}
@@ -5413,17 +5458,22 @@ FRESULT f_sectjnl_open (
 	stat = f.obj.stat;
 	f_close(&f);
 	if (res != FR_OK) return res;
-	if (cl != want) return FR_DENIED;
-	if (fs->csize == 1) {
+	if (cl != want) return FR_DENIED;		/* the end of the card belongs to another file */
+	if (fs->csize == 1) {					/* two 1-sector clusters: the second must follow the first */
 		FFOBJID o; o.fs = fs; o.sclust = cl; o.objsize = 1024; o.stat = 0; o.n_frag = 0;
-		if ((FF_FS_EXFAT && fs->fs_type == FS_EXFAT) ? stat != 2 : get_fat(&o, cl) != cl + 1) return FR_DENIED;
+		if ((FF_FS_EXFAT && fs->fs_type == FS_EXFAT) ? stat != 2 : get_fat(&o, cl) != cl + 1) return FR_DENIED;	/* exFAT: stat 2 = one contiguous run */
 	}
 	sj_lba = a; sj_pdrv = fs->pdrv;
 	return FR_OK;
 }
 #endif
 
-/* exFAT only: delete half-written entry sets in one folder */
+/* exFAT only. A power cut that half-writes a folder sector can leave a file entry set whose
+   checksum no longer matches. dir_read skips such a set, but it stays on the card: the folder keeps an
+   entry no tool trusts (chkdsk/fsck flag it), and FatFs can't reuse the slots. f_purge_torn marks every torn
+   set in one folder as deleted (the InUse bit of each of its entries). Its clusters are left alone, as lost
+   space, since a torn stream entry's cluster number can't be trusted. *n gets the number of sets removed.
+   FAT/FAT32: does nothing (a torn long name there is already ignored and harmless). */
 FRESULT f_purge_torn (
 	const TCHAR* path,
 	UINT* n
@@ -5464,20 +5514,20 @@ FRESULT f_purge_torn (
 				DWORD blk = dj.dptr;
 				UINT k, nsec = dj.dir[XDIR_NumSec];
 				res = load_xdir(&dj);
-				if (res == FR_INT_ERR) {
+				if (res == FR_INT_ERR) {			/* torn: delete the 0x85 entry and its in-use secondaries */
 					res = dir_sdi(&dj, blk);
 					for (k = 0; res == FR_OK && k <= nsec && k <= 18; k++) {
 						res = move_window(fs, dj.sect);
 						if (res != FR_OK) break;
 						b = dj.dir[XDIR_Type];
-						if (k > 0 && b != ET_STREAM && b != ET_FILENAME) break;
+						if (k > 0 && b != ET_STREAM && b != ET_FILENAME) break;	/* not part of this set any more */
 						dj.dir[XDIR_Type] = b & 0x7F;
 						fs->wflag = 1;
 						res = dir_next(&dj, 0);
 					}
 					cnt++;
 					if (res == FR_NO_FILE) { res = FR_OK; break; }
-					continue;
+					continue;						/* dj is at the entry after the set */
 				}
 				if (res != FR_OK) break;
 			}
@@ -7542,7 +7592,11 @@ DWORD ClustToSect(
 	return clst2sect(fs,clst);
 }
 //------------------------------------------------------------------------------
-/* Read the first btr bytes of a file given only its start cluster, following the FAT chain (read only, FAT12/16/32) */
+/* read the first btr bytes of a file given only its start
+   cluster, following the FAT chain.  Read-only: data sectors go straight to
+   buff (whole sectors), the final partial sector goes through the 512-byte
+   bounce buffer.  FAT12/16/32 only; exFAT (possible no-FAT-chain files) is
+   refused so the caller falls back to f_open. */
 FRESULT f_read_cluster_chain (FATFS* fs, DWORD sclust, FSIZE_t fsize, BYTE* buff, UINT btr, BYTE* bounce)
 {
 	FFOBJID obj;

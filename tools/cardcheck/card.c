@@ -14,6 +14,19 @@ void reg(u32 a, u16 v)
 void rom_page(u16 p) { reg(0x9880000, p); }
 void psram_page(u16 p) { reg(0x9860000, p); }
 void save_page(u16 p) { reg(0x9C00000, p); }
+u16 page_game = 0x0200;
+/* The black cards have 1 MB there. Of the blue one and the first Omega nobody knows: with 128 KB alone, every page above would be the player's save once more. So one
+   byte in each page is tried, and the two that could be the save's are put back first thing */
+int save_pages_there(void)
+{
+	vu8 *b = (vu8 *)(SAVE_WIN + 0x123); u8 was[2]; int ok = 1, p;
+	save_page(0x10); was[1] = *b; save_page(0); was[0] = *b;
+	for(p = 0x20; p < 0xF0; p += 0x10) { save_page(p); *b = (u8)(was[(p >> 4) & 1] ^ (p | 5)); }
+	for(p = 0x20; p < 0xF0; p += 0x10) { save_page(p); if(*b != (u8)(was[(p >> 4) & 1] ^ (p | 5))) ok = 0; }
+	save_page(0x10); if(*b != was[1]) { ok = 0; *b = was[1]; }
+	save_page(0); if(*b != was[0]) { ok = 0; *b = was[0]; }
+	return ok;
+}
 static void sd_mode(u16 v) { reg(0x9400000, v); }
 /* a chip's ID words: the read-ID command and the reset, nothing that changes the chip */
 u16 __attribute__((noinline)) chip_word(u32 base, u32 word)	/* on its own, so harmless.py can read it on its own */
@@ -70,13 +83,13 @@ int card_find(void)
 {
 	u32 game, at, found = 0;
 	on_card = 0; facts.loader = LOADER_UNREAD;
-	rom_page(PAGE_GAME); game = head_sum();
+	page_game = 0x0200; rom_page(PAGE_GAME); game = head_sum();
 	rom_page(0x8002);
 	if(head_sum() != game && looks_like_a_program()) { menu_page = 0x8002; on_card = 1; }
 	else
 	{
 		rom_page(0x0001);
-		if(head_sum() != game && looks_like_a_program()) { menu_page = 0x0001; on_card = 1; }
+		if(head_sum() != game && looks_like_a_program()) { menu_page = 0x0001; on_card = 1; page_game = 0x0400; }
 	}
 	if(!on_card) { rom_page(PAGE_GAME); card.kind = CARD_UNKNOWN; card.sure = 0; return 0; }
 	sd_mode(0);

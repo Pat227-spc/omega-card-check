@@ -11,6 +11,7 @@
 #define BAR RGB5(6,10,17)
 #define TMP "/CARDCHK.TMP"
 #define SAVE_COPY "/CARDCHK.SAV"	/* the second 64 KB of the save memory, as long as the save chip is measured */
+#define SAVE_KEPT "/CARDCHK.OLD"
 #define STATE_TMP "/CARDCHK.STA"	/* 448 KB: the card itself writes a save state into it */
 #define STEP 0x9E3779B1u
 extern u8 work[], save_was[]; extern FATFS fs; extern FIL fil; extern int sd_ok; extern u32 limit; extern u16 first_waitcnt;
@@ -25,6 +26,10 @@ int yes_no(const char *yes);
 int ask(const char *title, const char *question);
 /* the whole game memory: write it (0: (B) is held), read it as a game does, keep it busy with long copies */
 extern u32 mem_step, mem_all; int mem_write(u32 seed, u32 step); void mem_game(struct bad *g, u32 seed, u32 step); void mem_drain(u32 seconds);
+void text_at(const char *s, u32 x, u32 y, u16 c);
+/* sleep.c */
+int sleep_test(void);
+void report_now(void); void report_back(void); void test_line(const char *name);
 /* measure.c */
 void measure(void);
 void light(u16 v);

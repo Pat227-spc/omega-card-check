@@ -1,130 +1,89 @@
-# Card check for EZ-Flash Omega
+> ⚠️ **OMEGA ONLY** ⚠️
+> Card Check is made **only** for the EZ-Flash Omega and Omega Definitive Edition (black, blue, first-gen and Rev B).
+> **Do not** run it on any other flashcart (EZ-Flash IV/3in1/Junior, EverDrive, SuperCard, ChisFlash, bootleg/repro carts, etc.) or in an emulator.
+> On other carts it can read wrong, write to the wrong save chip and damage your saves.
+> Back up your SD card and saves before running it.
 
-White screen? Lost saves? Freezes? Find out whether it is the Omega, the SD card or the game.
-
-![The menu](screens/menu.png)
+# Card Check for EZ-Flash Omega
 
 ## What it is
 
-- One file, `CARDCHECK.gba`. Nothing to install
-- It starts like a game, from any kernel: EZ-Flash's own, DS Style and others
-- It tells you what it found and what to do about it
+- We made Card Check to help find out whether a problem comes from your Omega, your SD card or a game
+- It is one file, `CARDCHECK.gba`, with nothing to install. It starts like a game from EZ-Flash's kernel, DS Style and others
 
-## What it checks
+## What it does
 
-| Part | What it can find |
-|---|---|
-| **Omega RAM** (runs games started from SD) | Dead, loose, a worn chip, faults that come and go |
-| **Omega storage** (NOR: games installed on the Omega) | Faults |
-| **Omega kernel** | Kernel, boot loader or old firmware trouble |
-| **Saves on the Omega** | Save file and save state faults |
-| **Clock, light, rumble** | One of them does nothing |
-| **SD card** | Fake, worn, slow, wrong format, full, not removed safely |
-| **Games** | Damaged, still zipped, in too many pieces, a kind the Omega can't play |
-| **Save files** | Damaged |
-
-It can also **set the clock**, for games like Pokemon.
+- Checks the Omega's RAM, storage, kernel, clock, light and rumble
+- Checks save memory and save states
+- Checks the SD card, games and save files
+- Shows each problem and what you can do about it
+- Can set the clock, for games that use one
+- **Omega report** records how your Omega behaves
+- **Sleep and start** checks whether the Omega's RAM keeps its data while the console sleeps, and records when a game starts
 
 ## How to use it
 
-1. Copy your SD card to a computer
+1. Back up your SD card and saves to a computer
 2. Copy `CARDCHECK.gba` to the SD card
 3. Start it like a game
-4. Turn the pages with **Left / Right**
-5. Pick with **Up / Down**, start with **(A)**
+4. Turn the pages with **Left / Right**, pick with **Up / Down**, and start with **(A)**
 
-Not sure what to pick? The first page checks everything in about 1 minute.
-
-To set the clock, go to the **Omega** page and pick the third line.
-
-### Your results
-
-![The results](screens/results.png)
-
-- You see one page, or two when something was found
-- It shows what it is, what you may notice, what is still safe, how sure it is and what to do
-- All details are in `CARDCHECK.TXT` on the SD card
-- Some faults come and go. It may ask you to run the test again
-- It remembers earlier runs and says how sure it is: "Not certain yet", "Likely", "Quite sure"
-
-If your kernel asks about a save `CARDCHECK.sav` afterwards, press **(B)**. The tool has no save.
+- Not sure what to pick? The first page, **Check everything**, takes about 1 minute
+- To set the clock, go to the **Omega** page and pick **Set the clock**
+- For **Sleep and start**, press **Left** once to open **Report**, then **Down**, then **(A)**. Each time the screen goes blank, wait at least 1 minute and press **START**. It ends with three restarts that show the Nintendo logo; don't press anything during those. This takes about 4 minutes
+- The details go into `CARDCHECK.TXT` at the top level of the SD card. Each run is added after the earlier ones
+- If your kernel asks about a save `CARDCHECK.sav` afterwards, press **(B)**. Card Check has no save
 
 ## Safety
 
-**Copy your SD card to a computer first. Don't switch off while a test runs. Use it at your own risk.**
-
-It does write some things:
-
-| Where | What happens |
-|---|---|
-| SD card | Writes its report and test files, then removes the test files |
-| SD card free space | Written only if you say yes. What was there is put back |
-| Save chip on the Omega | Tested only where no save is in it. What was there is put back |
-| Clock | Changed only when you use **Set the clock** |
-
-It never erases or writes the game flash or the kernel flash.
-
-### Measure this Omega does more
-
-- It starts a tiny EEPROM game in Omega RAM
-- It lets the Omega write `CARDCHK.STA` to the SD card, then removes it
-- It runs save flash commands, including erase, only when the first 64 KB of the save chip are empty
-- An erase can clear the whole save chip. Older data in the second 64 KB is first copied to the SD card as `CARDCHK.SAV`, then checked and put back if needed
-
-**If the Omega switches off during this test:** copy `CARDCHK.SAV` (if it is there) to a computer **before you run the tool again**. The next run removes it.
-
-### What it can't do
-
-- It can't prove that a card is good. A fault that comes and goes can hide
-- Some fake SD cards only show when they are written full. That takes hours on a computer: H2testw (Windows) or F3 (Mac, Linux)
-- It remembers earlier runs per SD card, so don't share one SD card between two Omegas while testing
+- The **Sleep and start** test writes only `CARDCHECK.TXT`. If an earlier test was interrupted, it also clears out that test's leftover temporary files
+- Some other menu tests, including **Check everything**, write to the save chip and put back what they test
+- The save-state tests overwrite the Omega's separate save-state memory, which is lost when the power goes off
+- Other tests use temporary files on the SD card and remove them afterwards. Card Check writes to free space on the SD card only if you say yes, and puts back what was there
+- **Set the clock** changes the Omega's clock
+- Card Check never writes to or erases game flash or kernel flash
+- **Don't switch off during a test.** The only exception is **Sleep and start** getting stuck: if the screen stays blank for 10 seconds after you press START, or the restart never finishes, you can switch off. Earlier results are already saved
+- If you find `CARDCHK.SAV` or `CARDCHK.OLD` on the SD card after an interrupted test, copy it to your computer before you run Card Check again
+- Card Check can't prove that a card is good. Some faults come and go
+- It remembers earlier runs on the SD card, so don't share one SD card between two Omegas while testing
+- Use it at your own risk
 
 ## Tested on
 
-| Omega | How to tell | Tested on a real one |
-|---|---|---|
-| Omega DE, Rev B | Black board | Yes, two, up to version 1.4 |
-| Omega DE, Rev A | Black board | Not yet |
-| Omega DE B | **Blue board, marked EZODE-B** | Not yet. **Can you help?** |
-| Omega, the first one | No rumble | Not yet. **Can you help?** |
+- Two real black Omega DE (Rev B)
+- Not yet on a blue card or a first Omega
 
-- All four were tested on an emulator, with many simulated cards, most of them broken on purpose, and power cuts at random moments
-- One of the two real ones has a worn RAM chip, and the check found it
+## Help wanted / Send us your log
 
-## Help wanted: measure your Omega
+We especially need logs from **blue Omega DE** cards and **first Omega** cards. Logs from other Omegas are welcome too.
 
-**Measure this Omega** records timings, chips and how your Omega answers. These measurements help an emulator act like real Omegas. It takes about 2 minutes.
+1. Back up your SD card and saves
+2. Start `CARDCHECK.gba` and run **Sleep and start** (described above)
+3. Open `CARDCHECK.TXT` from the top level of the SD card and glance through it
+4. [Send us your log](https://github.com/Pat227-spc/omega-card-check/issues/new?template=card-log.yml) by dragging the file into the form
 
-1. Copy your SD card to a computer. This matters most with a blue card or a first Omega: nobody has tried those yet
-2. Start `CARDCHECK.gba`, press **Left** once, then **(A)**
-3. Take `CARDCHECK.TXT` from the SD card
-4. Look through it: names of damaged games or other files can be in it
-5. Open an issue here and attach it. Tell us which Omega and which kernel you have
+The log has no personal info, but it can include the names of games or files from your SD card.
 
 ## Build it yourself
 
-### You need
+You need devkitARM and libgba (from devkitPro) and Python 3.
 
-- devkitARM and libgba (from devkitPro)
-- Python 3
+```sh
+export DEVKITPRO=/opt/devkitpro
+export PATH=$DEVKITPRO/devkitARM/bin:$DEVKITPRO/tools/bin:$PATH
+bash tools/cardcheck/build.sh CARDCHECK.gba
+```
 
-### Steps
-
-    export DEVKITPRO=/opt/devkitpro
-    export PATH=$DEVKITPRO/devkitARM/bin:$DEVKITPRO/tools/bin:$PATH
-    bash tools/cardcheck/build.sh CARDCHECK.gba
-
-- The build stops if code that could erase or write the game or kernel flash gets in (`tools/cardcheck/harmless.py`)
-- Changed it? Try it only with your SD card copied to a computer
+- On Linux, compare your file with ours using `sha256sum -c SHA256SUMS`
+- A different compiler version can give a different file. We used devkitARM 16.1.0
+- The build stops if it finds code that could erase or write the game or kernel flash (`tools/cardcheck/harmless.py`)
 
 ## Credits
 
-- **EZ-Flash**: kernel source and font
-- **FrankieT19**: DS Style kernel, and for his help
-- **Torii** by Erik Båvenstrand: measurements of a real Omega DE
-- **FatFs** by ChaN
-- **libgba** and **devkitARM** by devkitPro
+- **EZ-Flash**, for their kernel source and font
+- **FrankieT19 (DS Style)**, for DS Style and his help
+- Other parts we use are listed in [CREDITS.md](CREDITS.md). Changes are in [CHANGELOG.md](CHANGELOG.md)
 
-Details are in [CREDITS.md](CREDITS.md). Changes are in [CHANGELOG.md](CHANGELOG.md). This is not an official EZ-Flash product.
+This is not an official EZ-Flash product.
 
 Pat227

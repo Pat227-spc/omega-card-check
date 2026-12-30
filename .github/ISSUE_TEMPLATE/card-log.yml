@@ -1,0 +1,61 @@
+name: Send a card log
+description: Send us CARDCHECK.TXT from your EZ-Flash Omega or Omega DE
+title: "Card log: "
+labels: ["card log"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping us! Attach `CARDCHECK.TXT` from the top level of your SD card.
+        The log has no personal info, but it can include the names of games or files from your SD card. Please glance at it before posting, because your post will be public.
+  - type: dropdown
+    id: card
+    attributes:
+      label: Card
+      options:
+        - Omega DE black
+        - Omega DE blue
+        - first-gen Omega
+        - Rev B / not sure
+    validations:
+      required: true
+  - type: input
+    id: kernel
+    attributes:
+      label: Kernel version
+      description: The kernel you use and its version, for example the EZ-Flash kernel or DS Style
+    validations:
+      required: true
+  - type: input
+    id: cardcheck
+    attributes:
+      label: Card Check version
+      description: The version shown in your log
+      placeholder: "1.6"
+    validations:
+      required: true
+  - type: input
+    id: sdcard
+    attributes:
+      label: SD card size and brand
+      placeholder: "32 GB, brand name"
+    validations:
+      required: false
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened
+      description: Which test you ran and anything you saw on the screen
+    validations:
+      required: false
+  - type: markdown
+    attributes:
+      value: |
+        **Attach CARDCHECK.TXT:** drag the file into a text box above. Please glance at the log before posting.
+  - type: checkboxes
+    id: attach
+    attributes:
+      label: Log file
+      options:
+        - label: I dragged CARDCHECK.TXT into this form and glanced at it before posting.
+          required: true

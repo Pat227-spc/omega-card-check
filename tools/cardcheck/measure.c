@@ -1,6 +1,6 @@
-/* measure.c: "Measure this Omega". Every line in the report that starts with M is one measurement, so an emulator
-   can be made to act like the card. It reads and takes times. What it writes: the game memory and the save state memory (both
+/* measure.c: "Omega report". It reads and takes times. What it writes: the game memory and the save state memory (both
    forget when the power goes), its own test file on the SD card, and the save memory only when no save is in it, which is then put back. */
+
 #include "card.h"
 #include "ui.h"
 static u32 *const t = (u32 *)save_was;	/* room for 8,000 times */
@@ -70,7 +70,7 @@ static void m_loader(void)
 static void m_pages(void)
 {
 	static const u16 black[] = { 0x8000, 0x8001, 0x8002, 0x8003, 0x8004, 0x8010, 0x8020, 0x803E, 0x9002, 0xA002, 0xB002, 0xC002, 0xD002, 0xE002, 0xF002, 0x0200, 0x0201, 0x0208, 0x0240, 0x0280, 0x0000, 0x0001, 0x0002, 0x0010, 0x0040, 0x0100, 0x01FF, 0 };
-	static const u16 blue[] = { 0x0001, 0x1001, 0x2001, 0x3001, 0x4001, 0x5001, 0x6001, 0x7001, 0x8001, 0x9001, 0xF001, 0x0200, 0x0000, 0x0002, 0x0010, 0x0040, 0x0100, 0 };
+	static const u16 blue[] = { 0x0001, 0x1001, 0x2001, 0x3001, 0x4001, 0x5001, 0x6001, 0x7001, 0x8001, 0x9001, 0xF001, 0x0400, 0x0401, 0x0200, 0x0000, 0x0002, 0x0010, 0x0040, 0x0100, 0 };
 	const u16 *page = menu_page == 0x8002 ? black : blue; u32 i, k, n = menu_page == 0x8002 ? 27 : 17;
 	test("Pages");
 	for(k = 0; k < 4; k++) { psram_page(k * 0x1000); for(i = 0; i < 8; i++) mem_fill((vu32 *)(PSRAM_WIN + i * 0x100000), 64, 0xC0DE0000 + k * 256 + i * 16, 1); } psram_page(0);	/* the game memory: every megabyte says where it is */
@@ -103,7 +103,7 @@ static void m_lock(void)
 	}
 	say("M lock%s", s); end(0, "");
 }
-/* ---- odd corners of the bus, each one a place where an emulator can only guess ---- */
+/* ---- how the other memory windows answer ---- */
 static void m_bus(void)
 {
 	u32 i, k, n; u16 a[6]; static const u32 place[] = { 0x08000000, 0x08000200, 0x08012340, 0x08800000, 0x09000000, 0x09400000, 0x09E00000, 0x09E00800 }; vu16 *w = (vu16 *)PSRAM_WIN; char s[190];
@@ -118,7 +118,7 @@ static void m_bus(void)
 	for(k = i = 0; i < 1024; i++) if(R16(0x9E00000 + i * 2) != 0x4000 + i) k++;
 	reg(0x9400000, 0); say("M sd_mode%s buffer_wrong=%lu", s, k);
 	reg(0x9400000, 3); for(n = 0, i = 0; i < 8; i++) { u16 v = R16(place[i]); n += siprintf(s + n, " %08lX=%04X", place[i], v); } reg(0x9400000, 1); reg(0x9400000, 0); say("M sd_mode3%s", s);	/* the mode in which it says busy or ready */
-#ifdef FOR_TORII
+#ifdef FOR_TORII	
 	k = 0x4444;
 #else
 	w[8] = 0x3333; reg(0x9400000, 1); w[8] = 0x4444; reg(0x9400000, 0); k = w[8];	/* does a write into the game memory land while the card is in SD mode? */
@@ -127,7 +127,7 @@ static void m_bus(void)
 	say("M sd_mode_write psram=%s byte_in_buffer=%04X,%04X", k == 0x4444 ? "lands" : k == 0x3333 ? "lost" : "other", a[0], a[1]); bar(2, 5);
 	/* single bytes into the game memory; and a DMA from the card to the card */
 	w[0] = 0x1111; w[1] = 0x2222; *(vu8 *)(PSRAM_WIN + 1) = 0xAB; *(vu8 *)(PSRAM_WIN + 2) = 0xCD; say("M byte_write psram=%04X,%04X", w[0], w[1]);
-	/* a copy from the card to the card by DMA: the words may go somewhere else than asked. Here both ends lie in the
+	/* a copy from the card to the card by DMA: measured once, the target stayed as it was, so its words went somewhere else. Here both ends lie in the
 	   game memory: wherever they go, no flash chip is near */
 	for(i = 0; i < 256; i++) { w[i] = 0x7700 + i; w[0x8000 + i] = 0x6600 + i; }
 	DMA_Copy(3, (void *)(PSRAM_WIN + 0x10000), (void *)PSRAM_WIN, DMA16 | 64);
@@ -135,6 +135,7 @@ static void m_bus(void)
 	a[0] = n; a[1] = k; for(n = 0, k = 256, i = 0; i < 256; i++) if(w[0x8000 + i] != 0x6600 + i) { if(!n) k = i; n++; }
 	say("M dma_card_to_card target_changed=%u right=%u source_changed=%lu from=%lu target=%04X,%04X,%04X source=%04X,%04X,%04X", a[0], a[1], n, k, w[0], w[1], w[2], w[0x8000], w[0x8001], w[0x8002]); bar(3, 5);
 	/* the save memory's pages: two of its bits are not wired? Only in the part without battery */
+	if(!save_pages_there()) { say("M save_pages none"); end(0, ""); return; }
 	for(i = 0x20; i < 0x100; i += 0x10) { save_page(i); *(vu8 *)(SAVE_WIN + 0x123) = i | 5; }
 	for(n = 0, i = 0x20; i < 0x130; i += 0x10) { save_page(i); n += siprintf(s + n, "%s%02X", n ? "," : "", *(vu8 *)(SAVE_WIN + 0x123)); }
 	save_page(0x21); n = *(vu8 *)(SAVE_WIN + 0x123); save_page(0x28); k = *(vu8 *)(SAVE_WIN + 0x123); save_page(0); say("M save_pages 20..120=%s odd21=%02lX half28=%02lX", s, n, k); end(0, "");
@@ -333,7 +334,7 @@ static int half_copy(int back)	/* 0 = done */
 	if(f_close(&fil) != FR_OK && r == FR_OK) r = FR_DISK_ERR;
 	return r != FR_OK;
 }
-/* an erase in a game: does it clear the save memory, or does the card only say so? */
+/* an erase in a game: does it clear the save memory, or does the card only say so? (an erase can leave a byte unchanged) */
 static void m_erase(void)
 {
 	static const u8 old[4] = { 0x11, 0x22, 0x33, 0x44 }; u8 r[12], m[5]; u32 i, c; u16 ime = REG_IME;
@@ -362,8 +363,8 @@ static void m_erase_seen(void)
 }
 extern void start_as_game(void) __attribute__((long_call)); extern void game_resume(void);	/* fast.s: the BIOS resets the CPU and starts what lies at 0x08000000; that comes back through game_resume */
 static void waste(u32 n) { u32 c = cycles(); while(cycles() - c < n) ; }
-/* The EEPROM. Asked from the console's memory, right after the page has changed or after a reset, it may give no right answer. A real game is loaded by the
-   card's own chip, runs from the cartridge, and asks later. So a tiny real game does it (game/eeprom.c), with every one of these three things on its own */
+/* The EEPROM. Earlier versions asked it from the console's memory, right after the page had changed or after a reset, and two cards gave no right answer. A real game is loaded by the
+   card's own chip, runs from the cartridge, and asks later. So a tiny real game does it now (game/eeprom.c), with every one of these three things on its own */
 #include "eeprom.h"
 extern const u8 ee_game[], ee_game_end[];
 static u16 ee_bits[96]; static struct ee_job job __attribute__((section(".sbss")));

@@ -1,5 +1,6 @@
-/* card_id.h: which EZ-Flash card is this? The card check names it.
-   Pure: no hardware in here. Who reads the facts: Card_ReadFacts() (tools/cardcheck).
+/* card_id.h: which EZ-Flash card is this? The kernel looks before it does anything else, and the card check names it. One set of rules for the kernel
+   and the tool.
+   Pure: no hardware in here. Who reads the facts: Card_ReadFacts() (kernel: card_guard.c, tool: tools/cardcheck).
 
    The cards, from EZ-Flash's own sources (Apache-2.0) and Torii's notes (E. Båvenstrand, Apache-2.0):
                          kernel file          kernel lives in                menu mode = ROM page register   firmware word
@@ -84,7 +85,7 @@ static inline const char *Card_KernelFile(int kind)
 /* Looks for a kernel file name that starts in p[0..n), p having n + CARD_NAME_ROOM readable bytes. Plain text, or UTF-16 (a zero after every
    letter); capitals count. Returns the names seen as bits: 1 ezkernelnew.bin, 2 ezbluekernel.bin, 4 ezkernel.bin. */
 #define CARD_NAME_ROOM 40u
-#ifndef CARD_FAST	/* may be set to put the byte loop into IWRAM */
+#ifndef CARD_FAST	/* the kernel puts the byte loop into IWRAM: 16 KB in some milliseconds */
 #define CARD_FAST
 #endif
 static unsigned CARD_FAST __attribute__((noinline)) Card_NextE(const unsigned char *p, unsigned i, unsigned n)
